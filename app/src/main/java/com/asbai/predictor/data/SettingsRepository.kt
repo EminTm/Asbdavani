@@ -42,6 +42,23 @@ class SettingsRepository(context: Context) {
         prefs.edit().putString(KEY_RISK_PROFILE, profile.name).apply()
     }
 
+    fun getHubUrl(): String {
+        return prefs.getString(KEY_HUB_URL, DEFAULT_HUB_URL)
+            ?.takeIf { it.isNotBlank() } ?: DEFAULT_HUB_URL
+    }
+
+    fun saveHubUrl(url: String) {
+        prefs.edit().putString(KEY_HUB_URL, url.trim().ifBlank { DEFAULT_HUB_URL }).apply()
+    }
+
+    fun getIngestSecret(): String {
+        return prefs.getString(KEY_INGEST_SECRET, "") ?: ""
+    }
+
+    fun saveIngestSecret(secret: String) {
+        prefs.edit().putString(KEY_INGEST_SECRET, secret.trim()).apply()
+    }
+
     fun getHistory(): List<SavedPrediction> {
         val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<SavedPrediction>>(raw) }
@@ -67,5 +84,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_WEIGHTS = "quant_model_weights"
         private const val KEY_RISK_PROFILE = "risk_profile"
         private const val KEY_HISTORY = "quant_prediction_history"
+        private const val KEY_HUB_URL = "cloudflare_hub_url"
+        private const val KEY_INGEST_SECRET = "cloudflare_ingest_secret"
+        const val DEFAULT_HUB_URL = "https://asbdavani-hub-api.jbra911.workers.dev"
     }
 }
