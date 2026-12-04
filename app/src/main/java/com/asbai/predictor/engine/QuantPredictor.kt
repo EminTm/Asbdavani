@@ -31,13 +31,29 @@ object QuantPredictor {
         riskProfile: RiskProfile,
         newsNotes: String,
         scratchedKeys: Set<String> = emptySet()
-    ): Result<QuantPredictionOutput> = runCatching {
+    ): Result<QuantPredictionOutput> {
         val readResult = PageReaderEngine.read(rawText, pageTitle, sourceUrl)
-        val ctx = readResult.context
+        return predictFromContext(
+            ctx = readResult.context,
+            sourceLabel = readResult.sourceLabel,
+            weights = weights,
+            riskProfile = riskProfile,
+            newsNotes = newsNotes,
+            scratchedKeys = scratchedKeys
+        )
+    }
 
+    fun predictFromContext(
+        ctx: ParsedRaceContext,
+        sourceLabel: String,
+        weights: ModelWeights,
+        riskProfile: RiskProfile,
+        newsNotes: String,
+        scratchedKeys: Set<String> = emptySet()
+    ): Result<QuantPredictionOutput> = runCatching {
         val activeHorses = ctx.horses.filterNot { "${it.number}:${it.horseName}" in scratchedKeys }
         if (activeHorses.size < 2) {
-            error("جدول اسب‌ها با ساختار کافی پیدا نشد. لطفاً در «مرورگر سایت» داخل صفحه‌ی دقیق مسابقه بروید و دکمه استخراج را بزنید.")
+            error("جدول اسب‌ها با ساختار کافی پیدا نشد. لطفاً از مخزن آنلاین انتخاب کنید یا از «مرورگر سایت» استخراج بزنید.")
         }
 
         val fieldSize = activeHorses.size
@@ -141,10 +157,10 @@ object QuantPredictor {
         val preScores = enriched.map { e ->
             val c = e.computed
             val summary = buildList {
-                add("شانس ${e.winProb}٪ (ضریب ${fmt1(e.fairOdds)} | ارزش ≥ ${fmt1(e.minValueOdds)})")
+                add("مدل برنامه ${e.techProb}٪ | ترکیب ${e.winProb}٪ (ضریب ≥ ${fmt1(e.minValueOdds)})")
                 if (c.marketProb != null && e.edgePct != null) {
                     val sign = if (e.edgePct >= 0) "+${e.edgePct}" else "${e.edgePct}"
-                    add("بازار خالص ${c.marketProb.roundToInt()}٪ | Edge $sign٪")
+                    add("سایت‌ها ${c.marketProb.roundToInt()}٪ | Edge $sign٪")
                 }
                 if (e.quarterKellyPct >= 0.5) add("Kelly ${fmt1(e.quarterKellyPct)}٪")
                 if (c.horse.bestTimeSec != null) add("تایم ${formatSec(c.horse.bestTimeSec)}")
@@ -184,7 +200,7 @@ object QuantPredictor {
             }
 
             val marketBadge = when {
-                idx <= 1 && mRank != null && mRank <= 2 -> "🥇 طلایی (توافق بازار)"
+                idx <= 1 && mRank != null && mRank <= 2 -> "🥇 طلایی (توافق مدل و سایت)"
                 c.steamRatio >= 0.08 -> "🔥 پول هوشمند (افت ضریب)"
                 idx <= 2 && (e.edgePct ?: 0) >= 12 -> "🥈 نقره‌ای (شکار ارزش)"
                 else -> ""
@@ -214,6 +230,10 @@ object QuantPredictor {
                 mark = mark,
                 winProbability = e.winProb,
                 placeProbability = e.placeProb,
+                techWinProbability = e.techProb,
+                marketConsensusPct = c.marketProb,
+                edgePercent = e.edgePct,
+                siteBreakdown = c.horse.siteBreakdown,
                 formScore = overall10,
                 abilityScore = abilityScore,
                 speedFitnessScore = speedFitnessScore,
@@ -245,7 +265,7 @@ object QuantPredictor {
             .maxByOrNull { (it.edgePct ?: 0) + (it.computed.steamRatio * 100).roundToInt() }
             ?.let { e ->
                 val c = e.computed
-                val edgeTxt = e.edgePct?.let { "اختلاف ارزش +$it٪ نسبت به بازار دارد (Kelly ${fmt1(e.quarterKellyPct)}٪)" }
+                val edgeTxt = e.edgePct?.let { "اختلاف ارزش +$it٪ نسبت به سایت‌ها دارد (مدل ${e.techProb}٪ در برابر بازار ${c.marketProb?.roundToInt()}٪)" }
                     ?: "از نظر فنی و وزنی پتانسیل شگفتی‌سازی دارد"
                 DarkHorsePick(
                     number = c.horse.number,
@@ -294,7 +314,7 @@ object QuantPredictor {
             confidenceStars = stars,
             advantageNote = advantageNote,
             comboSuggestion = comboSuggestion,
-            extractionSource = readResult.sourceLabel,
+            extractionSource = sourceLabel,
             scratchedKeys = scratchedKeys.toList(),
             consensusSummary = "موتور کمی خودآموز (${weights.totalRacesLogged} کورس آموزش‌دیده)",
             preScores = preScores,
@@ -347,7 +367,8 @@ object QuantPredictor {
 
     private fun computeNormalizedMarketProbs(horses: List<ParsedHorseRow>): List<Double?> {
         val rawProbs = horses.map { h ->
-            h.marketAgfPct?.takeIf { it > 0.0 }
+            h.marketConsensusPct?.takeIf { it > 0.0 }
+                ?: h.marketAgfPct?.takeIf { it > 0.0 }
                 ?: h.marketOdds?.takeIf { it > 1.0 }?.let { 100.0 / it }
         }
         val validCount = rawProbs.count { it != null }
@@ -525,7 +546,7 @@ object QuantPredictor {
         if (avgBestTime != null) {
             horses.filter { it.bestTimeSec != null }.minByOrNull { it.bestTimeSec!! }?.let { f ->
                 if ((f.marketAgfPct ?: 50.0) < 15.0) {
-                    list.add(AnomalySignal("سریع‌ترین رکورد کم‌توجه: #${f.number} ${f.horseName}", "نکته تاکتیکی", "بهترین زمان (${formatSec(f.bestTimeSec!!)}) را دارد اما AGF پایینی گرفته است."))
+                    list.add(AnomalySignal("سریع‌ترین رکورد کم‌توجه: #${f.number} ${f.horseName}", "نکته تاکتیکی", "بهترین زمان (${formatSec(f.bestTimeSec!!)}) را دارد اما درصد بازار پایینی گرفته است."))
                 }
             }
         }
