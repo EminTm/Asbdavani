@@ -44,6 +44,7 @@ import com.asbai.predictor.model.HorseAnalysis
 import com.asbai.predictor.model.PredictionReport
 import com.asbai.predictor.model.TopPick
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun PredictionResultView(
@@ -64,7 +65,6 @@ fun PredictionResultView(
             Icon(Icons.Default.Share, contentDescription = null)
         }
 
-        // خلاصه کورس + ستاره‌های اطمینان + Advantage Pick + منبع خوانش
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
@@ -112,7 +112,6 @@ fun PredictionResultView(
             }
         }
 
-        // اسب‌های خط‌خورده (Scratch) با امکان بازگردانی
         if (report.scratchedKeys.isNotEmpty()) {
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp)) {
@@ -132,7 +131,6 @@ fun PredictionResultView(
             }
         }
 
-        // ثبت برنده واقعی برای آموزش خودکار مدل
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.elevatedCardColors(containerColor = Color(0xFFE8F5E9))
@@ -179,7 +177,7 @@ fun PredictionResultView(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.BarChart, contentDescription = null, tint = Color(0xFF2E7D32))
                         Spacer(Modifier.width(8.dp))
-                        Text("ضرایب منصفانه و حداقل ضریب باارزش", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color(0xFF1B5E20))
+                        Text("مقایسه سریع مدل برنامه با سایت‌ها و ارزش شرط", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color(0xFF1B5E20))
                     }
                     if (valuePicks.isNotEmpty()) {
                         Spacer(Modifier.height(6.dp))
@@ -256,7 +254,7 @@ fun PredictionResultView(
         }
 
         if (report.horseAnalyses.isNotEmpty()) {
-            Text("آنالیز کامل اسب‌ها (۳ ستون تخصصی SPAIA)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
+            Text("آنالیز کامل اسب‌ها (مدل برنامه vs سایت‌های آنلاین)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
             report.horseAnalyses.sortedByDescending { it.winProbability }.forEach { horse ->
                 HorseAnalysisCard(horse = horse, onScratch = { onToggleScratch(horse.number, horse.horseName) })
             }
@@ -326,13 +324,38 @@ private fun HorseAnalysisCard(horse: HorseAnalysis, onScratch: () -> Unit) {
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("برد: ${horse.winProbability}٪ (سکو: ${horse.placeProbability}٪)", style = MaterialTheme.typography.labelMedium)
+                Text("برد نهایی: ${horse.winProbability}٪ (سکو: ${horse.placeProbability}٪)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 if (horse.fairOdds > 0) {
                     Text("ضریب باارزش ≥ ${String.format(Locale.US, "%.1f", horse.minValueOdds)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 }
             }
             Spacer(Modifier.height(4.dp))
             LinearProgressIndicator(progress = { (horse.winProbability.coerceIn(0, 100)) / 100f }, modifier = Modifier.fillMaxWidth().height(7.dp))
+
+            Spacer(Modifier.height(8.dp))
+            Surface(color = Color(0xFFF3F6F9), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("🧠 مدل برنامه: ${horse.techWinProbability}٪", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color(0xFF0E5A3E))
+                        val mktTxt = horse.marketConsensusPct?.let { "${it.roundToInt()}٪" } ?: "—"
+                        val edgeTxt = horse.edgePercent?.let { e -> if (e >= 0) " (+$e٪ ارزش)" else " ($e٪)" } ?: ""
+                        Text("🌐 سایت‌ها: $mktTxt$edgeTxt", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color(0xFF1A4B7C))
+                    }
+                    if (horse.siteBreakdown.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        horse.siteBreakdown.forEach { (site, info) ->
+                            val pctTxt = info.fairProbPct?.let { "${it}٪" } ?: "—"
+                            val oddsTxt = when {
+                                info.openingOdds != null && info.liveOdds != null && info.openingOdds != info.liveOdds ->
+                                    " (ضریب ${String.format(Locale.US, "%.1f", info.openingOdds)} ← ${String.format(Locale.US, "%.1f", info.liveOdds)})"
+                                info.liveOdds != null -> " (ضریب ${String.format(Locale.US, "%.1f", info.liveOdds)})"
+                                else -> ""
+                            }
+                            Text("• ${site.uppercase(Locale.US)}: $pctTxt$oddsTxt", style = MaterialTheme.typography.labelSmall, color = Color(0xFF424242))
+                        }
+                    }
+                }
+            }
 
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
