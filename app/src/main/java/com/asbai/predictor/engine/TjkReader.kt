@@ -7,6 +7,18 @@ object TjkReader {
     private val agfRegex = Regex("""%\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*%""")
     private val timeDotRegex = Regex("""\b(\d)[.:](\d{2})[.:](\d{2})\b""")
 
+    private fun normTr(s: String): String {
+        return s.replace("\u0307", "")
+            .replace('İ', 'I').replace('ı', 'i')
+            .replace('Ş', 'S').replace('ş', 's')
+            .replace('Ğ', 'G').replace('ğ', 'g')
+            .replace('Ü', 'U').replace('ü', 'u')
+            .replace('Ö', 'O').replace('ö', 'o')
+            .replace('Ç', 'C').replace('ç', 'c')
+            .lowercase()
+            .trim()
+    }
+
     fun splitSections(rawText: String): List<RaceSection> {
         val lines = PageReaderEngine.toAsciiDigits(rawText).lines()
         val headerIndices = mutableListOf<Int>()
@@ -14,9 +26,9 @@ object TjkReader {
         for (i in lines.indices) {
             val ln = lines[i]
             if (!ln.contains("|")) continue
-            val cells = ln.split("|").map { it.trim() }
-            val hasAt = cells.any { Regex("""at\s*[iİı]sm[iİı]""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-            val hasJokey = cells.any { Regex("""jokey""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+            val cells = ln.split("|").map { normTr(it) }
+            val hasAt = cells.any { Regex("""at\s*ism""").containsMatchIn(it) }
+            val hasJokey = cells.any { "jokey" in it }
             if (hasAt && hasJokey) headerIndices.add(i)
         }
 
@@ -26,7 +38,7 @@ object TjkReader {
             val start = maxOf(0, hIdx - 8)
             val end = headerIndices.getOrNull(k + 1)?.let { maxOf(start + 1, it - 8) } ?: lines.size
             val chunk = lines.subList(start, end).joinToString("\n")
-            val kosu = Regex("""(\d+)\.\s*Ko[sş]u""", RegexOption.IGNORE_CASE).find(chunk)?.groupValues?.get(1)
+            val kosu = Regex("""(\d+)\.\s*kosu""").find(normTr(chunk))?.groupValues?.get(1)
             RaceSection(label = kosu?.let { "دور $it" } ?: "دور ${k + 1}", rawChunk = chunk)
         }
     }
@@ -37,12 +49,12 @@ object TjkReader {
         var distMeters: Int? = null
         var surface = ""
         for (ln in lines.take(45)) {
-            val dm = Regex("""(\d{3,4})\s*(?:m\.?\s*)?(Çim|Kum|Sentetik)""", RegexOption.IGNORE_CASE).find(ln)
+            val dm = Regex("""(\d{3,4})\s*(?:m\.?\s*)?(cim|kum|sentetik)""").find(normTr(ln))
             if (dm != null) {
                 distMeters = dm.groupValues[1].toIntOrNull()
-                val s = dm.groupValues[2].lowercase()
+                val s = dm.groupValues[2]
                 surface = when {
-                    "çim" in s -> "چمن"
+                    "cim" in s -> "چمن"
                     "kum" in s -> "خاکی"
                     "sentetik" in s -> "سنتتیک"
                     else -> ""
@@ -52,7 +64,7 @@ object TjkReader {
         }
 
         val horses = parseTables(lines)
-        val kosuTitle = lines.firstOrNull { Regex("""\d+\.\s*Ko[sş]u""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+        val kosuTitle = lines.firstOrNull { Regex("""\d+\.\s*kosu""").containsMatchIn(normTr(it)) }
         val title = kosuTitle?.take(60) ?: pageTitle.ifBlank { "مسابقات ترکیه (TJK)" }
         val ctx = ParsedRaceContext(title, distMeters, surface, horses)
         val label = if (horses.size >= 2) "موتور اختصاصی ترکیه TJK (${horses.size} اسب ✅)" else "جدول TJK پیدا نشد"
@@ -62,7 +74,6 @@ object TjkReader {
     private fun parseTables(lines: List<String>): List<ParsedHorseRow> {
         val out = mutableListOf<ParsedHorseRow>()
         var inTable = false
-        var colShift: Int? = null
 
         var idxNum = -1; var idxName = -1; var idxWeight = -1; var idxJockey = -1
         var idxOwner = -1; var idxTrainer = -1; var idxGate = -1; var idxHp = -1
@@ -71,68 +82,51 @@ object TjkReader {
 
         for (line in lines) {
             if (!line.contains("|")) continue
-            val cells = line.split("|").map { it.trim() }
-            val hasAtIsmi = cells.any { Regex("""at\s*[iİı]sm[iİı]""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-            val hasJokey = cells.any { Regex("""jokey""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+            val rawCells = line.split("|").map { it.trim() }
+            val normCells = rawCells.map { normTr(it) }
+            val hasAtIsmi = normCells.any { Regex("""at\s*ism""").containsMatchIn(it) }
+            val hasJokey = normCells.any { "jokey" in it }
 
             if (hasAtIsmi && hasJokey) {
                 if (out.size >= 2) break
                 inTable = true
-                colShift = null
-                idxNum = cells.indexOfFirst { it.equals("N", true) || it == "#" }
-                idxName = cells.indexOfFirst { Regex("""at\s*[iİı]sm[iİı]""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxWeight = cells.indexOfFirst { Regex("""s[iı]klet""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxJockey = cells.indexOfFirst { Regex("""jokey""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxOwner = cells.indexOfFirst { Regex("""sah[iİı]p""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxTrainer = cells.indexOfFirst { Regex("""antren[oö]r""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxGate = cells.indexOfFirst { Regex("""^st\.?$""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxHp = cells.indexOfFirst { it.equals("HP", true) }
-                idxSon6 = cells.indexOfFirst { Regex("""son\s*6""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxKgs = cells.indexOfFirst { it.equals("KGS", true) }
-                idxS20 = cells.indexOfFirst { it.equals("s20", true) }
-                idxBestTime = cells.indexOfFirst { Regex("""en\s*[iİı]y[iİı]""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                idxGny = cells.indexOfFirst { it.equals("Gny", true) }
-                idxAgf = cells.indexOfFirst { Regex("""agf""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                idxNum = normCells.indexOfFirst { it == "n" || it == "#" || it == "no" }
+                idxName = normCells.indexOfFirst { Regex("""at\s*ism""").containsMatchIn(it) }
+                idxWeight = normCells.indexOfFirst { "siklet" in it }
+                idxJockey = normCells.indexOfFirst { "jokey" in it }
+                idxOwner = normCells.indexOfFirst { "sahip" in it }
+                idxTrainer = normCells.indexOfFirst { "antrenor" in it }
+                idxGate = normCells.indexOfFirst { Regex("""^st\.?$""").containsMatchIn(it) }
+                idxHp = normCells.indexOfFirst { it == "hp" }
+                idxSon6 = normCells.indexOfFirst { Regex("""son\s*6""").containsMatchIn(it) }
+                idxKgs = normCells.indexOfFirst { it == "kgs" }
+                idxS20 = normCells.indexOfFirst { it == "s20" }
+                idxBestTime = normCells.indexOfFirst { Regex("""en\s*iyi""").containsMatchIn(it) }
+                idxGny = normCells.indexOfFirst { "gny" in it || "ganyan" in it }
+                idxAgf = normCells.indexOfFirst { "agf" in it }
                 continue
             }
 
             if (!inTable || idxName < 0) continue
 
-            // تشخیص خودکار جابجایی ستون ناشی از colspan در ستون Forma
-            if (colShift == null) {
-                val atCell = cells.getOrNull(idxName).orEmpty()
-                val nextCell = cells.getOrNull(idxName + 1).orEmpty()
-                colShift = if (Regex("""^\d{1,2}\.?$""").matches(atCell) && Regex("""[A-Za-zÇĞİÖŞÜçğıöşü]{2,}""").containsMatchIn(nextCell)) {
-                    1
-                } else {
-                    0
-                }
-            }
-
-            val shift = colShift ?: 0
-            fun cellAt(baseIdx: Int): String {
-                if (baseIdx < 0) return ""
-                return cells.getOrNull(baseIdx + shift).orEmpty()
-            }
+            fun cellAt(idx: Int): String = if (idx >= 0) rawCells.getOrNull(idx).orEmpty() else ""
 
             val rawNameCell = cellAt(idxName)
-            if (rawNameCell.isBlank() || Regex("""toplam|koşmaz|at\s*[iİı]sm""", RegexOption.IGNORE_CASE).containsMatchIn(rawNameCell)) {
+            val normName = normTr(rawNameCell)
+            if (rawNameCell.isBlank() || listOf("toplam", "kosmaz", "at ismi", "withdrawn").any { it in normName }) {
                 continue
             }
 
             val firstSeg = rawNameCell.split("·").firstOrNull()?.trim().orEmpty()
-            val numAndName = Regex("""^(\d{1,2})\s*[.\-)]\s*(.+)$""").find(firstSeg)
+            val numAndName = Regex("""^(\d{1,2})\s*[.\-)]\s*(?:\((\d{1,2})\)\s*[.\-)]?\s*)?(.+)$""").find(firstSeg)
 
-            val explicitNum = if (idxNum >= 0) cellAt(idxNum)
-            else if (shift == 1) cells.getOrNull(idxName).orEmpty()
-            else ""
-
-            val number = Regex("""^(\d{1,2})\.?$""").find(explicitNum)?.groupValues?.get(1)
+            val explicitNum = cellAt(idxNum)
+            val number = Regex("""(\d{1,2})""").find(explicitNum)?.groupValues?.get(1)
                 ?: numAndName?.groupValues?.get(1)
                 ?: (out.size + 1).toString()
 
-            val cleanName = (numAndName?.groupValues?.get(2) ?: firstSeg)
-                .replace(Regex("""\b(KG|DB|SK|GKR|YP|ÖG|K)\b"""), "")
+            val cleanName = (numAndName?.groupValues?.get(3) ?: firstSeg)
+                .replace(Regex("""\b(KG|DB|SK|GKR|YP|ÖG|TGK|DS|K)\b"""), "")
                 .replace(Regex("""\s+"""), " ")
                 .trim()
 
@@ -140,6 +134,7 @@ object TjkReader {
 
             val son6Digits = cellAt(idxSon6).filter { it.isDigit() }.map { ch -> if (ch == '0') 10 else ch.digitToInt() }
             val gate = Regex("""(\d{1,2})""").find(cellAt(idxGate))?.groupValues?.get(1)?.toIntOrNull()
+                ?: numAndName?.groupValues?.get(2)?.toIntOrNull()
             val weight = Regex("""(\d{2}(?:[.,]\d)?)""").find(cellAt(idxWeight))?.value?.replace(",", ".")?.toDoubleOrNull()
             val hp = cellAt(idxHp).trimEnd('.').replace(",", ".").toDoubleOrNull()
             val kgs = cellAt(idxKgs).trimEnd('.').toIntOrNull()
@@ -154,7 +149,7 @@ object TjkReader {
                 ParsedHorseRow(
                     number = number,
                     gate = gate,
-                    horseName = cleanName.take(40),
+                    horseName = cleanName.take(45),
                     weightKg = weight,
                     rating = hp,
                     recentDigits = son6Digits,
