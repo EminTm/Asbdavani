@@ -18,6 +18,13 @@ data class ScrapedPage(
 )
 
 @Serializable
+data class SiteOddsInfo(
+    val openingOdds: Double? = null,
+    val liveOdds: Double? = null,
+    val fairProbPct: Double? = null
+)
+
+@Serializable
 enum class RiskProfile(val label: String, val multiplierNote: String) {
     BALANCED(
         label = "متعادل و علمی (پیشنهادی)",
@@ -63,7 +70,9 @@ data class ParsedHorseRow(
     val marketAgfPct: Double? = null,
     val owner: String = "",
     val trainer: String = "",
-    val jockey: String = ""
+    val jockey: String = "",
+    val marketConsensusPct: Double? = null,
+    val siteBreakdown: Map<String, SiteOddsInfo> = emptyMap()
 )
 
 @Serializable
@@ -150,6 +159,10 @@ data class HorseAnalysis(
     val mark: String = "",
     val winProbability: Int = 0,
     val placeProbability: Int = 0,
+    val techWinProbability: Int = 0,
+    val marketConsensusPct: Double? = null,
+    val edgePercent: Int? = null,
+    val siteBreakdown: Map<String, SiteOddsInfo> = emptyMap(),
     val formScore: Int = 5,
     val abilityScore: Int = 5,
     val speedFitnessScore: Int = 5,
