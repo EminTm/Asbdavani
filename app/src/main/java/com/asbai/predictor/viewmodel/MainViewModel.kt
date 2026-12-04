@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.asbai.predictor.data.SettingsRepository
 import com.asbai.predictor.engine.PageReaderEngine
+import com.asbai.predictor.engine.ParsedRaceContext
 import com.asbai.predictor.engine.QuantPredictor
 import com.asbai.predictor.engine.RaceSection
 import com.asbai.predictor.model.DiscoveredLink
@@ -14,6 +15,10 @@ import com.asbai.predictor.model.PredictionReport
 import com.asbai.predictor.model.RiskProfile
 import com.asbai.predictor.model.SavedPrediction
 import com.asbai.predictor.network.AsbdavaniScraper
+import com.asbai.predictor.network.HubClient
+import com.asbai.predictor.network.HubIngestHorse
+import com.asbai.predictor.network.HubIngestPayload
+import com.asbai.predictor.network.HubRaceSummary
 import com.asbai.predictor.util.AppUpdateInfo
 import com.asbai.predictor.util.AppUpdater
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +55,14 @@ data class MainUiState(
     val isFetchingSite: Boolean = false,
     val isAnalyzing: Boolean = false,
     val needsWebViewHint: Boolean = false,
+    val hubUrl: String = SettingsRepository.DEFAULT_HUB_URL,
+    val ingestSecret: String = "",
+    val hubRaces: List<HubRaceSummary> = emptyList(),
+    val selectedHubRaceId: String? = null,
+    val isLoadingHub: Boolean = false,
+    val isSyncingToHub: Boolean = false,
+    val activeHubContext: ParsedRaceContext? = null,
+    val activeHubSourceLabel: String = "",
     val currentReport: PredictionReport? = null,
     val currentPredictionId: String? = null,
     val history: List<SavedPrediction> = emptyList(),
@@ -72,6 +85,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(
         MainUiState(
+            hubUrl = repo.getHubUrl(),
+            ingestSecret = repo.getIngestSecret(),
             weights = repo.getWeights(),
             riskProfile = repo.getRiskProfile(),
             history = repo.getHistory(),
@@ -80,7 +95,144 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    init { checkForAppUpdate(silent = true) }
+    init {
+        checkForAppUpdate(silent = true)
+        refreshHubRaces(silent = true)
+    }
+
+    fun refreshHubRaces(silent: Boolean = false) {
+        val url = _uiState.value.hubUrl
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingHub = true, errorMessage = if (silent) it.errorMessage else null) }
+            HubClient.fetchRaces(url, today).fold(
+                onSuccess = { races ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingHub = false,
+                            hubRaces = races,
+                            statusMessage = if (!silent) "مخزن آنلاین بروزرسانی شد (${races.size} کورس)." else it.statusMessage
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingHub = false,
+                            errorMessage = if (silent) it.errorMessage else (err.message ?: "خطا در اتصال به مخزن کلودفلر")
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun selectHubRace(raceId: String) {
+        val url = _uiState.value.hubUrl
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingHub = true, selectedHubRaceId = raceId, errorMessage = null, statusMessage = "در حال دریافت دیتای کورس و درصد سایت‌ها...") }
+            HubClient.fetchRaceDetail(url, raceId).fold(
+                onSuccess = { loaded ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingHub = false,
+                            activeHubContext = loaded.context,
+                            activeHubSourceLabel = loaded.sourceLabel,
+                            scratchedKeys = emptySet(),
+                            raceDataInput = "",
+                            rawPayloadWithJson = "",
+                            raceSections = emptyList()
+                        )
+                    }
+                    analyzeCurrentRace()
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(isLoadingHub = false, errorMessage = err.message ?: "خطا در دریافت کورس از مخزن", statusMessage = null)
+                    }
+                }
+            )
+        }
+    }
+
+    fun syncExtractToHub() {
+        val state = _uiState.value
+        val activeSection = state.raceSections.getOrNull(state.selectedSectionIndex)
+        val payloadText = activeSection?.rawChunk ?: state.rawPayloadWithJson.ifBlank { state.raceDataInput }
+        if (payloadText.isBlank()) {
+            showError("ابتدا از سایت یا مرورگر اطلاعات کورس را استخراج کنید.")
+            return
+        }
+        if (state.ingestSecret.isBlank()) {
+            showError("برای ارسال به مخزن، ابتدا INGEST_SECRET را در تب کالیبراسیون وارد و ذخیره کنید.")
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingToHub = true, errorMessage = null) }
+            val readRes = withContext(Dispatchers.Default) {
+                PageReaderEngine.read(payloadText, state.pageTitle, state.urlInput)
+            }
+            val ctx = readRes.context
+            if (ctx.horses.size < 2) {
+                _uiState.update { it.copy(isSyncingToHub = false, errorMessage = "داده کافی برای ارسال به مخزن پیدا نشد.") }
+                return@launch
+            }
+
+            val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val urlLower = state.urlInput.lowercase(Locale.US)
+            val sourceName = when {
+                "unibet" in urlLower -> "unibet"
+                "tjk" in urlLower -> "tjk"
+                "asbdavani" in urlLower -> "asbdavani_live"
+                else -> "webview"
+            }
+            val raceNum = Regex("""(?:دور|Race|Ko[sş]u)\s*(\d+)""", RegexOption.IGNORE_CASE)
+                .find(ctx.raceTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val trackRaw = ctx.raceTitle.substringBefore("—").trim().take(35).ifBlank { sourceName }
+            val trackSlug = trackRaw.lowercase(Locale.US).replace(Regex("""[^a-z0-9]+"""), "_").trim('_').ifBlank { sourceName }
+
+            val ingestPayload = HubIngestPayload(
+                raceId = "${today}_${trackSlug}_r${raceNum}",
+                raceDate = today,
+                track = trackRaw,
+                raceNumber = raceNum,
+                title = ctx.raceTitle,
+                distanceMeters = ctx.distanceMeters,
+                surface = ctx.surface,
+                source = sourceName,
+                horses = ctx.horses.map { h ->
+                    HubIngestHorse(
+                        number = h.number,
+                        gate = h.gate,
+                        name = h.horseName,
+                        weightKg = h.weightKg,
+                        rating = h.rating,
+                        formString = h.formString,
+                        recentDigits = h.recentDigits,
+                        daysSinceLast = h.daysSinceLast,
+                        bestTimeSec = h.bestTimeSec,
+                        s20Score = h.s20Score,
+                        jockey = h.jockey,
+                        trainer = h.trainer,
+                        owner = h.owner,
+                        odds = h.marketOdds,
+                        pct = h.marketAgfPct
+                    )
+                }
+            )
+
+            HubClient.ingestRace(state.hubUrl, state.ingestSecret, ingestPayload).fold(
+                onSuccess = {
+                    _uiState.update { it.copy(isSyncingToHub = false, statusMessage = "✅ با موفقیت به مخزن کلودفلر ارسال شد (${ctx.horses.size} اسب از $sourceName).") }
+                    refreshHubRaces(silent = true)
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isSyncingToHub = false, errorMessage = err.message ?: "خطا در ارسال به مخزن") }
+                }
+            )
+        }
+    }
 
     fun checkForAppUpdate(silent: Boolean = false) {
         viewModelScope.launch {
@@ -134,13 +286,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateRaceDataInput(text: String) {
         viewModelScope.launch {
             val sections = withContext(Dispatchers.Default) { PageReaderEngine.splitRaceSections(text, _uiState.value.urlInput) }
-            _uiState.update { it.copy(raceDataInput = text, rawPayloadWithJson = "", raceSections = sections, selectedSectionIndex = 0, scratchedKeys = emptySet()) }
+            _uiState.update {
+                it.copy(
+                    raceDataInput = text,
+                    rawPayloadWithJson = "",
+                    raceSections = sections,
+                    selectedSectionIndex = 0,
+                    scratchedKeys = emptySet(),
+                    activeHubContext = null,
+                    selectedHubRaceId = null
+                )
+            }
         }
     }
 
     fun selectRaceSection(index: Int) {
         if (index !in _uiState.value.raceSections.indices) return
-        _uiState.update { it.copy(selectedSectionIndex = index, scratchedKeys = emptySet()) }
+        _uiState.update { it.copy(selectedSectionIndex = index, scratchedKeys = emptySet(), activeHubContext = null, selectedHubRaceId = null) }
         analyzeCurrentRace()
     }
 
@@ -155,7 +317,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun fetchFromSite(customUrl: String? = null) {
         val targetUrl = (customUrl ?: _uiState.value.urlInput).trim()
         viewModelScope.launch {
-            _uiState.update { it.copy(isFetchingSite = true, urlInput = targetUrl, errorMessage = null, statusMessage = "در حال دریافت صفحه...", needsWebViewHint = false) }
+            _uiState.update {
+                it.copy(
+                    isFetchingSite = true,
+                    urlInput = targetUrl,
+                    errorMessage = null,
+                    statusMessage = "در حال دریافت صفحه...",
+                    needsWebViewHint = false,
+                    activeHubContext = null,
+                    selectedHubRaceId = null
+                )
+            }
             scraper.fetchPage(targetUrl).fold(
                 onSuccess = { page ->
                     val (sections, parsedCount) = withContext(Dispatchers.Default) {
@@ -191,6 +363,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     selectedTab = AppTab.PREDICT, urlInput = url, pageTitle = title.ifBlank { "صفحه زنده مسابقات" },
                     raceDataInput = cleanVisible, rawPayloadWithJson = rawExtracted,
                     raceSections = sections, selectedSectionIndex = 0, scratchedKeys = emptySet(),
+                    activeHubContext = null, selectedHubRaceId = null,
                     needsWebViewHint = false, errorMessage = null
                 )
             }
@@ -200,10 +373,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun analyzeCurrentRace() {
         val state = _uiState.value
+        val hubCtx = state.activeHubContext
+
+        if (hubCtx != null) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isAnalyzing = true, errorMessage = null) }
+                val result = withContext(Dispatchers.Default) {
+                    QuantPredictor.predictFromContext(
+                        ctx = hubCtx,
+                        sourceLabel = state.activeHubSourceLabel,
+                        weights = state.weights,
+                        riskProfile = state.riskProfile,
+                        newsNotes = state.newsNotesInput,
+                        scratchedKeys = state.scratchedKeys
+                    )
+                }
+                handlePredictionResult(result, state.hubUrl, hubCtx.raceTitle)
+            }
+            return
+        }
+
         val activeSection = state.raceSections.getOrNull(state.selectedSectionIndex)
         val sourcePayload = activeSection?.rawChunk ?: state.rawPayloadWithJson.ifBlank { state.raceDataInput }
         if (sourcePayload.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "ابتدا اطلاعات مسابقه را دریافت یا وارد کنید.") }
+            _uiState.update { it.copy(errorMessage = "ابتدا یک کورس از مخزن آنلاین انتخاب کنید یا از سایت دریافت کنید.") }
             return
         }
         val targetTitle = if (activeSection != null) "${state.pageTitle} — ${activeSection.label}" else state.pageTitle
@@ -213,21 +406,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = withContext(Dispatchers.Default) {
                 QuantPredictor.predict(sourcePayload, targetTitle, state.urlInput, state.weights, state.riskProfile, state.newsNotesInput, state.scratchedKeys)
             }
-            result.fold(
-                onSuccess = { out ->
-                    val timeStr = SimpleDateFormat("yyyy/MM/dd - HH:mm", Locale.US).format(Date(System.currentTimeMillis()))
-                    val id = UUID.randomUUID().toString()
-                    val saved = SavedPrediction(id, timeStr, state.urlInput, state.raceDataInput.take(300), out.report, out.featureVectors)
-                    repo.addHistory(saved)
-                    _uiState.update {
-                        it.copy(isAnalyzing = false, currentReport = out.report, currentPredictionId = id, livePreScores = out.report.preScores, history = repo.getHistory(), statusMessage = "تحلیل آماده شد (${out.report.horseAnalyses.size} اسب | ${out.report.extractionSource})")
-                    }
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isAnalyzing = false, errorMessage = err.message ?: "خطا در پردازش صفحه", statusMessage = null) }
-                }
-            )
+            handlePredictionResult(result, state.urlInput, state.raceDataInput.take(300))
         }
+    }
+
+    private fun handlePredictionResult(
+        result: Result<com.asbai.predictor.engine.QuantPredictionOutput>,
+        sourceUrl: String,
+        excerpt: String
+    ) {
+        result.fold(
+            onSuccess = { out ->
+                val timeStr = SimpleDateFormat("yyyy/MM/dd - HH:mm", Locale.US).format(Date(System.currentTimeMillis()))
+                val id = UUID.randomUUID().toString()
+                val saved = SavedPrediction(id, timeStr, sourceUrl, excerpt, out.report, out.featureVectors)
+                repo.addHistory(saved)
+                _uiState.update {
+                    it.copy(
+                        isAnalyzing = false,
+                        currentReport = out.report,
+                        currentPredictionId = id,
+                        livePreScores = out.report.preScores,
+                        history = repo.getHistory(),
+                        statusMessage = "تحلیل آماده شد (${out.report.horseAnalyses.size} اسب | ${out.report.extractionSource})"
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update { it.copy(isAnalyzing = false, errorMessage = err.message ?: "خطا در پردازش صفحه", statusMessage = null) }
+            }
+        )
     }
 
     fun recordActualWinner(winnerNumber: String, winnerName: String) {
@@ -244,15 +452,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveCalibration(weights: ModelWeights, riskProfile: RiskProfile) {
-        repo.saveWeights(weights); repo.saveRiskProfile(riskProfile)
+        repo.saveWeights(weights)
+        repo.saveRiskProfile(riskProfile)
         _uiState.update { it.copy(weights = weights, riskProfile = riskProfile, statusMessage = "تنظیمات و وزن‌ها ذخیره شدند.", errorMessage = null) }
+    }
+
+    fun saveHubSettings(hubUrl: String, ingestSecret: String) {
+        repo.saveHubUrl(hubUrl)
+        repo.saveIngestSecret(ingestSecret)
+        _uiState.update {
+            it.copy(
+                hubUrl = repo.getHubUrl(),
+                ingestSecret = repo.getIngestSecret(),
+                statusMessage = "تنظیمات مخزن کلودفلر ذخیره شد.",
+                errorMessage = null
+            )
+        }
+        refreshHubRaces(silent = false)
     }
 
     fun resetWeights() { _uiState.update { it.copy(weights = repo.resetWeights(), statusMessage = "وزن‌ها بازنشانی شدند.") } }
 
     fun openHistoryItem(item: SavedPrediction) {
         _uiState.update {
-            it.copy(currentReport = item.report, currentPredictionId = item.id, livePreScores = item.report.preScores, scratchedKeys = item.report.scratchedKeys.toSet(), urlInput = item.sourceUrl, selectedTab = AppTab.PREDICT, statusMessage = "گزارش تاریخچه (${item.timestamp}) بارگذاری شد.")
+            it.copy(
+                currentReport = item.report,
+                currentPredictionId = item.id,
+                livePreScores = item.report.preScores,
+                scratchedKeys = item.report.scratchedKeys.toSet(),
+                activeHubContext = null,
+                selectedHubRaceId = null,
+                urlInput = item.sourceUrl,
+                selectedTab = AppTab.PREDICT,
+                statusMessage = "گزارش تاریخچه (${item.timestamp}) بارگذاری شد."
+            )
         }
     }
 
