@@ -8,8 +8,8 @@ import kotlin.math.roundToInt
 
 object UnibetReader {
 
-    private val unibetHeaderRegex = Regex("""^(\d{1,2})\s*\((\d{1,2})?\)\s+([A-Za-z0-9'’.\- ]{2,45})$""")
-    private val unibetFormRegex = Regex("""^[0-9XPFRUBxpfrub]{1,10}$""")
+    private val unibetHeaderRegex = Regex("""^(\d{1,2})\s*(?:\((\d{1,2})\))?\s+(.{2,65})$""")
+    private val unibetFormRegex = Regex("""^[0-9XPFRUBxpfrub\-/]{1,12}$""")
     private val weightStoneRegex = Regex("""(\d{1,2})\s*st\s*(\d{1,2})\s*lbs""", RegexOption.IGNORE_CASE)
     private val weightKgRegex = Regex("""\b(4[5-9]|5[0-9]|6[0-5])(?:\.(\d))?\b""")
 
@@ -18,7 +18,8 @@ object UnibetReader {
         "non runner", "niet-renner", "uitgeschakeld", "voorspelling", "wedden", "odds", "form",
         "live", "info", "stats", "results", "racecard", "unibet", "paardenraces",
         "favoriet", "race", "races", "all", "today", "tomorrow", "cet", "gmt", "bst",
-        "vandaag", "morgen", "starttijd", "afstand", "lopers", "plaats", "winst", "prijs"
+        "vandaag", "morgen", "starttijd", "afstand", "lopers", "plaats", "winst", "prijs",
+        "weergave odds", "decimaal", "fractioneel", "amerikaans", "overige", "alle races"
     )
 
     fun read(cleanText: String, jsonBlocks: List<String>, pageTitle: String, sourceUrl: String): ReadPageResult {
@@ -27,7 +28,10 @@ object UnibetReader {
         val surface = parseSurface(lines)
         val heading = extractHeading(lines) ?: pageTitle.ifBlank { "مسابقات Unibet" }
 
-        val textHorses = parseFrankelCards(lines).ifEmpty { parseLineBlocks(lines) }
+        val frankel = parseFrankelCards(lines)
+        val fallback = parseLineBlocks(lines)
+        val textHorses = if (frankel.size >= fallback.size) frankel else fallback
+
         var bestHorses = textHorses
         var sourceLabel = if (bestHorses.size >= 2) "موتور اختصاصی Unibet (${bestHorses.size} اسب ✅)" else "داده کافی از Unibet یافت نشد"
 
@@ -44,11 +48,20 @@ object UnibetReader {
     }
 
     private fun parseFrankelCards(lines: List<String>): List<ParsedHorseRow> {
-        val headerIndices = lines.indices.filter { unibetHeaderRegex.matches(lines[it]) }
+        val headerIndices = mutableListOf<Int>()
+        for (i in lines.indices) {
+            val m = unibetHeaderRegex.find(lines[i]) ?: continue
+            val candidateName = m.groupValues[3].trim()
+            if (isValidHorseHeaderName(candidateName)) {
+                headerIndices.add(i)
+            }
+        }
         if (headerIndices.size < 2) return emptyList()
 
-        val footerIdx = lines.indexOfFirst { it.startsWith("Weergave odds", true) || it.startsWith("Wat kost gokken", true) }
-            .takeIf { it > 0 } ?: lines.size
+        val firstHeader = headerIndices.first()
+        val footerIdx = lines.indexOfFirst {
+            lines.indexOf(it) > firstHeader && it.startsWith("Wat kost gokken", true)
+        }.takeIf { it > firstHeader } ?: lines.size
 
         val out = mutableListOf<ParsedHorseRow>()
         for (hPos in headerIndices.indices) {
@@ -58,34 +71,43 @@ object UnibetReader {
             val number = hm.groupValues[1]
             val gate = hm.groupValues[2].toIntOrNull()
             val horseName = hm.groupValues[3].trim()
-            if (horseName.length < 2) continue
 
             val recentDigits = if (idx - 1 >= 0 && unibetFormRegex.matches(lines[idx - 1])) {
-                lines[idx - 1].map { ch -> if (ch == '0') 10 else if (ch.isDigit()) ch.digitToInt() else 9 }
+                lines[idx - 1].filter { it.isDigit() || it.uppercaseChar() in "XPFRUB" }
+                    .map { ch -> if (ch == '0') 10 else if (ch.isDigit()) ch.digitToInt() else 9 }
             } else emptyList()
 
             val nextIdx = headerIndices.getOrNull(hPos + 1)?.let { minOf(it, footerIdx) } ?: footerIdx
-            var jockey = ""; var trainer = ""; var weightKg: Double? = null
+            var jockey = ""
+            var trainer = ""
+            var weightKg: Double? = null
             var isNonRunner = false
             val oddsList = mutableListOf<Double>()
 
             for (k in (idx + 1) until nextIdx) {
                 val ln = lines[k]
-                if (ln.startsWith("Weergave odds", true) || ln.startsWith("WIN/", true)) break
+                if (ln.startsWith("Wat kost gokken", true)) break
                 if (ln.contains("Niet-Renner", true) || ln.contains("Non-Runner", true) || ln.equals("NR", true) || ln.contains("Scratched", true)) {
                     isNonRunner = true
                     break
                 }
-                if (jockey.isBlank() && Regex("""^J[A-Z]""").containsMatchIn(ln)) {
-                    jockey = ln.substring(1).replace(Regex("""\(\d+(?:\.\d+)?\).*$"""), "").replace(weightStoneRegex, "").trim()
+                if (jockey.isBlank() && Regex("""^J[:.\s]?[A-Z\p{L}]""").containsMatchIn(ln)) {
+                    jockey = ln.substring(1).trimStart(':', '.', ' ')
+                        .replace(Regex("""\(\d+(?:\.\d+)?\).*$"""), "")
+                        .replace(weightStoneRegex, "").trim()
                 }
-                if (trainer.isBlank() && Regex("""^T[A-Z]""").containsMatchIn(ln)) {
-                    trainer = ln.substring(1).trim()
+                if (trainer.isBlank() && Regex("""^T[:.\s]?[A-Z\p{L}]""").containsMatchIn(ln)) {
+                    trainer = ln.substring(1).trimStart(':', '.', ' ').trim()
                 }
                 val sw = weightStoneRegex.find(ln)
                 if (weightKg == null && sw != null) {
                     val kg = (((sw.groupValues[1].toDoubleOrNull() ?: 0.0) * 14.0 + (sw.groupValues[2].toDoubleOrNull() ?: 0.0)) * 0.45359237 * 10.0).roundToInt() / 10.0
                     if (kg in 40.0..75.0) weightKg = kg
+                }
+                if (weightKg == null) {
+                    val kgMatch = Regex("""(\d{2}(?:\.\d)?)\s*kg""", RegexOption.IGNORE_CASE).find(ln)
+                    val kgVal = kgMatch?.groupValues?.get(1)?.toDoubleOrNull()
+                    if (kgVal != null && kgVal in 40.0..75.0) weightKg = kgVal
                 }
                 val od = parseOddsToken(ln)
                 if (od != null && od > 1.0) oddsList.add(od)
@@ -97,7 +119,7 @@ object UnibetReader {
                 ParsedHorseRow(
                     number = number,
                     gate = gate,
-                    horseName = horseName,
+                    horseName = horseName.take(45),
                     weightKg = weightKg,
                     recentDigits = recentDigits,
                     openingOdds = oddsList.firstOrNull(),
@@ -108,6 +130,19 @@ object UnibetReader {
             )
         }
         return out
+    }
+
+    private fun isValidHorseHeaderName(name: String): Boolean {
+        val low = name.lowercase().trim()
+        if (low.length !in 2..55 || low in noiseWords) return false
+        if (low.startsWith("cet ") || low.startsWith("gmt ") || low.startsWith("bst ") ||
+            low.startsWith("race ") || low.startsWith("win") || low.startsWith("place") ||
+            low.startsWith("each") || low.startsWith("weergave") || low.startsWith("http")
+        ) return false
+        if (Regex("""^\d+(?:[.,]\d+)?\s*(?:m|f|y|km|kg|lbs|eur|€|\$|%)?$""", RegexOption.IGNORE_CASE).matches(low)) return false
+        if (Regex("""^(?:min|uur|sec|runners|lopers|start|tijd)\b""", RegexOption.IGNORE_CASE).containsMatchIn(low)) return false
+        if (parseOddsToken(name) != null) return false
+        return Regex("""\p{L}{2,}""").containsMatchIn(name)
     }
 
     private fun parseLineBlocks(lines: List<String>): List<ParsedHorseRow> {
@@ -123,7 +158,9 @@ object UnibetReader {
 
             val winFrom = maxOf(blockStart, i - 10)
             var number: String? = null
-            var horseName = ""; var jockey = ""; var trainer = ""
+            var horseName = ""
+            var jockey = ""
+            var trainer = ""
 
             for (k in (i - 1) downTo winFrom) {
                 val t = lines[k].trim()
@@ -146,7 +183,7 @@ object UnibetReader {
                 out.add(
                     ParsedHorseRow(
                         number = number ?: (out.size + 1).toString(),
-                        horseName = horseName.take(36),
+                        horseName = horseName.take(45),
                         weightKg = weightKgRegex.find(joined)?.value?.toDoubleOrNull(),
                         openingOdds = blockOdds.firstOrNull()?.takeIf { it > 1.0 },
                         marketOdds = blockOdds.lastOrNull()?.takeIf { it > 1.0 },
@@ -190,7 +227,7 @@ object UnibetReader {
                 val num = if (rawNum.isNotBlank() && rawNum.length <= 3) rawNum else (horses.size + 1).toString()
                 val rawOdds = o.optDouble("odds", 0.0)
                 val decOdds = if (rawOdds >= 100.0) rawOdds / 1000.0 else if (rawOdds > 1.0) rawOdds else null
-                horses.add(ParsedHorseRow(num, o.optInt("draw", 0).takeIf { it in 1..30 }, name.take(40), openingOdds = decOdds, marketOdds = decOdds))
+                horses.add(ParsedHorseRow(num, o.optInt("draw", 0).takeIf { it in 1..30 }, name.take(45), openingOdds = decOdds, marketOdds = decOdds))
             }
             if (horses.size >= 2) horses else null
         }.getOrNull()
@@ -204,7 +241,7 @@ object UnibetReader {
         val dec = Regex("""^(\d{1,3})[.,](\d{1,2})$""").find(s)
         if (dec != null) {
             val v = "${dec.groupValues[1]}.${dec.groupValues[2]}".toDoubleOrNull()
-            if (v != null && v in 1.05..200.0) return v
+            if (v != null && v in 1.05..250.0) return v
         }
         val frac = Regex("""^(\d{1,2})\s*/\s*(\d{1,2})$""").find(s)
         if (frac != null) {
@@ -216,9 +253,9 @@ object UnibetReader {
     }
 
     private fun isValidName(s: String): Boolean {
-        if (s.length !in 3..42 || s.lowercase() in noiseWords) return false
+        if (s.length !in 3..50 || s.lowercase() in noiseWords) return false
         if (s.startsWith("cet ", true) || s.startsWith("gmt ", true) || s.startsWith("http", true)) return false
-        if (!Regex("""[A-Za-z]{2,}""").containsMatchIn(s)) return false
+        if (!Regex("""\p{L}{2,}""").containsMatchIn(s)) return false
         return !Regex("""^\d[\d\s.,:/\-()]+$""").matches(s)
     }
 
