@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
@@ -100,11 +101,14 @@ private val SNIFFER_JS = """
         window.__capturedRacePayloads = [];
         function maybeSave(text) {
             try {
-                if (!text || text.length < 80 || text.length > 350000) return;
+                if (!text || text.length < 50 || text.length > 350000) return;
                 var l = text.toLowerCase();
-                if (l.indexOf("horse")!==-1 || l.indexOf("runner")!==-1 || l.indexOf("jockey")!==-1 || l.indexOf("outcomes")!==-1 || l.indexOf("betoffers")!==-1 || l.indexOf("اسب")!==-1) {
+                if (l.indexOf("horse")!==-1 || l.indexOf("runner")!==-1 || l.indexOf("jockey")!==-1 ||
+                    l.indexOf("outcomes")!==-1 || l.indexOf("betoffers")!==-1 || l.indexOf("odds")!==-1 ||
+                    l.indexOf("pool")!==-1 || l.indexOf("percent")!==-1 || l.indexOf("amount")!==-1 ||
+                    l.indexOf("اسب")!==-1 || l.indexOf("درصد")!==-1 || l.indexOf("ضریب")!==-1) {
                     window.__capturedRacePayloads.push(text);
-                    if (window.__capturedRacePayloads.length > 8) window.__capturedRacePayloads.shift();
+                    if (window.__capturedRacePayloads.length > 10) window.__capturedRacePayloads.shift();
                 }
             } catch (e) {}
         }
@@ -129,6 +133,19 @@ private val SNIFFER_JS = """
             });
             return origSend.apply(this, arguments);
         };
+        if (window.WebSocket) {
+            var OrigWS = window.WebSocket;
+            window.WebSocket = function(url, protocols) {
+                var ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
+                ws.addEventListener("message", function(ev) {
+                    try {
+                        if (typeof ev.data === "string") maybeSave(ev.data);
+                    } catch (e) {}
+                });
+                return ws;
+            };
+            window.WebSocket.prototype = OrigWS.prototype;
+        }
     })();
 """.trimIndent()
 
@@ -209,32 +226,91 @@ private fun StatusBanners(statusMessage: String?, errorMessage: String?, onDismi
 private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
-    var showRawData by remember { mutableStateOf(true) }
+    var showManualSite by remember { mutableStateOf(false) }
+    var showRawData by remember { mutableStateOf(false) }
     var showNotes by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
+        // کارت مخزن زنده کلودفلر
+        ElevatedCard(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.elevatedCardColors(containerColor = Color(0xFFE8F3EE))
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("📡 مخزن آنلاین کورس‌ها (کلودفلر)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color(0xFF0A4D2E))
+                    TextButton(onClick = { viewModel.refreshHubRaces(false) }, enabled = !state.isLoadingHub) {
+                        if (state.isLoadingHub) {
+                            CircularProgressIndicator(Modifier.width(16.dp).height(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        } else {
+                            Icon(Icons.Default.Refresh, null, modifier = Modifier.width(18.dp).height(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text("بروزرسانی")
+                    }
+                }
+
+                if (state.hubRaces.isEmpty()) {
+                    Text(
+                        text = if (state.isLoadingHub) "در حال دریافت لیست کورس‌های امروز..." else "کورس فعالی برای امروز از مخزن بارگذاری نشد. روی بروزرسانی بزنید یا از مرورگر سایت استفاده کنید.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF3A5A4B)
+                    )
+                } else {
+                    Text("یک کورس را انتخاب کنید تا هم تحلیل مدل برنامه و هم درصد سایت‌ها نمایش داده شود:", style = MaterialTheme.typography.labelSmall, color = Color(0xFF2B4C3E))
+                    Spacer(Modifier.height(6.dp))
+                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        state.hubRaces.forEach { race ->
+                            val timeSuffix = if (race.startTime.isNotBlank()) " (${race.startTime})" else ""
+                            FilterChip(
+                                selected = state.selectedHubRaceId == race.id,
+                                onClick = { viewModel.selectHubRace(race.id) },
+                                label = { Text("${race.track} — دور ${race.raceNumber}$timeSuffix") }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // کارت دریافت مستقیم / مرورگر سایت (تاشو برای خلوت بودن صفحه)
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text("انتخاب سایت مسابقات", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QUICK_SITES.forEach { (label, siteUrl) -> SuggestionChip(onClick = { viewModel.updateUrlInput(siteUrl) }, label = { Text(label) }) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { showManualSite = !showManualSite },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("🌐 دریافت دستی یا مرورگر سایت", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Icon(if (showManualSite) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
                 }
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(value = state.urlInput, onValueChange = { viewModel.updateUrlInput(it) }, label = { Text("آدرس صفحه مسابقات") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { viewModel.fetchFromSite() }, enabled = !state.isFetchingSite && !state.isAnalyzing, modifier = Modifier.weight(1f)) {
-                        if (state.isFetchingSite) { CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(8.dp)) }
-                        Text("دریافت مستقیم")
-                    }
-                    OutlinedButton(onClick = { viewModel.selectTab(AppTab.BROWSER) }, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Default.Language, null); Spacer(Modifier.width(6.dp)); Text("مرورگر سایت")
-                    }
-                }
-                if (state.needsWebViewHint) {
+                if (showManualSite) {
                     Spacer(Modifier.height(8.dp))
-                    Text("برای سایت‌های جدول‌دار از دکمه «مرورگر سایت» وارد شوید و دکمه استخراج را لمس کنید.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        QUICK_SITES.forEach { (label, siteUrl) -> SuggestionChip(onClick = { viewModel.updateUrlInput(siteUrl) }, label = { Text(label) }) }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(value = state.urlInput, onValueChange = { viewModel.updateUrlInput(it) }, label = { Text("آدرس صفحه مسابقات") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { viewModel.fetchFromSite() }, enabled = !state.isFetchingSite && !state.isAnalyzing, modifier = Modifier.weight(1f)) {
+                            if (state.isFetchingSite) { CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(8.dp)) }
+                            Text("دریافت مستقیم")
+                        }
+                        OutlinedButton(onClick = { viewModel.selectTab(AppTab.BROWSER) }, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.Language, null); Spacer(Modifier.width(6.dp)); Text("مرورگر سایت")
+                        }
+                    }
+                    if (state.needsWebViewHint) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("برای سایت‌های جدول‌دار از دکمه «مرورگر سایت» وارد شوید و دکمه استخراج را لمس کنید.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
                 }
             }
         }
@@ -255,22 +331,31 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
             }
         }
 
-        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(modifier = Modifier.fillMaxWidth().clickable { showRawData = !showRawData }, horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("داده‌های استخراج‌شده (${state.raceDataInput.length} کاراکتر)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Icon(if (showRawData) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
-                }
-                if (showRawData) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { clipboardManager.getText()?.text?.takeIf { it.isNotBlank() }?.let { viewModel.updateRaceDataInput(it) } }) {
-                            Icon(Icons.Default.ContentPaste, null); Spacer(Modifier.width(6.dp)); Text("چسباندن متن")
-                        }
-                        if (state.raceDataInput.isNotEmpty()) TextButton(onClick = { viewModel.updateRaceDataInput("") }) { Text("پاک کردن") }
+        if (state.raceDataInput.isNotBlank() || showRawData) {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth().clickable { showRawData = !showRawData }, horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("داده‌های استخراج‌شده دستی (${state.raceDataInput.length} کاراکتر)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Icon(if (showRawData) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
                     }
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(value = state.raceDataInput, onValueChange = { viewModel.updateRaceDataInput(it) }, label = { Text("متن یا جدول...") }, minLines = 4, maxLines = 8, modifier = Modifier.fillMaxWidth())
+                    if (showRawData) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { clipboardManager.getText()?.text?.takeIf { it.isNotBlank() }?.let { viewModel.updateRaceDataInput(it) } }) {
+                                Icon(Icons.Default.ContentPaste, null); Spacer(Modifier.width(6.dp)); Text("چسباندن متن")
+                            }
+                            if (state.raceDataInput.isNotEmpty()) TextButton(onClick = { viewModel.updateRaceDataInput("") }) { Text("پاک کردن") }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(value = state.raceDataInput, onValueChange = { viewModel.updateRaceDataInput(it) }, label = { Text("متن یا جدول...") }, minLines = 4, maxLines = 8, modifier = Modifier.fillMaxWidth())
+                    }
+                    if (state.raceDataInput.isNotBlank() && state.ingestSecret.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        FilledTonalButton(onClick = { viewModel.syncExtractToHub() }, enabled = !state.isSyncingToHub, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.CloudUpload, null); Spacer(Modifier.width(6.dp))
+                            Text(if (state.isSyncingToHub) "در حال ارسال به مخزن..." else "ارسال این استخراج به مخزن کلودفلر")
+                        }
+                    }
                 }
             }
         }
@@ -288,8 +373,12 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
             }
         }
 
-        Button(onClick = { viewModel.analyzeCurrentRace() }, enabled = !state.isAnalyzing && (state.raceDataInput.isNotBlank() || state.rawPayloadWithJson.isNotBlank()), modifier = Modifier.fillMaxWidth().height(52.dp)) {
-            Icon(Icons.Default.BarChart, null); Spacer(Modifier.width(8.dp)); Text("شروع تحلیل کمی پیشرفته (فوری)", fontWeight = FontWeight.Bold)
+        Button(
+            onClick = { viewModel.analyzeCurrentRace() },
+            enabled = !state.isAnalyzing && (state.activeHubContext != null || state.raceDataInput.isNotBlank() || state.rawPayloadWithJson.isNotBlank()),
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) {
+            Icon(Icons.Default.BarChart, null); Spacer(Modifier.width(8.dp)); Text("تحلیل مجدد / اجرای مدل کمی", fontWeight = FontWeight.Bold)
         }
 
         state.currentReport?.let { report ->
@@ -351,6 +440,7 @@ private fun LiveBrowserTab(initialUrl: String, onUrlChanged: (String) -> Unit, o
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) { view?.evaluateJavascript(SNIFFER_JS, null) }
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 view?.evaluateJavascript(SNIFFER_JS, null)
+                                CookieManager.getInstance().flush()
                                 if (!url.isNullOrBlank()) { currentUrl = url; urlBarText = url; onUrlChanged(url) }
                                 if (!view?.title.isNullOrBlank()) currentTitle = view?.title.orEmpty()
                             }
@@ -456,8 +546,36 @@ private fun HistoryTab(state: MainUiState, viewModel: MainViewModel) {
 private fun CalibrationTab(state: MainUiState, viewModel: MainViewModel) {
     var w by remember(state.weights) { mutableStateOf(state.weights) }
     var selectedRisk by remember(state.riskProfile) { mutableStateOf(state.riskProfile) }
+    var hubUrlInput by remember(state.hubUrl) { mutableStateOf(state.hubUrl) }
+    var secretInput by remember(state.ingestSecret) { mutableStateOf(state.ingestSecret) }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("📡 اتصال به مخزن کلودفلر (Hub)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = hubUrlInput,
+                    onValueChange = { hubUrlInput = it },
+                    label = { Text("آدرس ورکر کلودفلر") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = secretInput,
+                    onValueChange = { secretInput = it },
+                    label = { Text("رمز ارسال دیتا (INGEST_SECRET - اختیاری)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { viewModel.saveHubSettings(hubUrlInput, secretInput) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("ذخیره تنظیمات مخزن و تست اتصال")
+                }
+            }
+        }
+
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
