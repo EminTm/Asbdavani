@@ -6,6 +6,11 @@ object TjkReader {
 
     private val agfRegex = Regex("""%\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*%""")
     private val timeDotRegex = Regex("""\b(\d)[.:](\d{2})[.:](\d{2})\b""")
+    private val tooltipRegex = Regex(
+        """(?:kapal[ıi]\s*g[öo]zl[üu]k|dilinin\s*ba[ğg]lanaca[ğg][ıi]n[ıi]|kulakl[ıi]k\s*tak[ıi]laca[ğg][ıi]n[ıi]|ring\s*mahalinden|starta\s*kadar|tak[ıi]laca[ğg][ıi]n[ıi]\s*ifade|ba[ğg]lanaca[ğg][ıi]n[ıi]\s*ifade|ifade\s*eder).*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val equipRegex = Regex("""\b(?:KG|DB|SKG|SK|GKR|YP|ÖG|TGK|DS|BB|K)\b""")
 
     private fun normTr(s: String): String {
         return s.replace("\u0307", "")
@@ -125,10 +130,10 @@ object TjkReader {
                 ?: numAndName?.groupValues?.get(1)
                 ?: (out.size + 1).toString()
 
-            val cleanName = (numAndName?.groupValues?.get(3) ?: firstSeg)
-                .replace(Regex("""\b(KG|DB|SK|GKR|YP|ÖG|TGK|DS|K)\b"""), "")
+            val cleanName = tooltipRegex.replace(numAndName?.groupValues?.get(3) ?: firstSeg, "")
+                .let { equipRegex.replace(it, "") }
                 .replace(Regex("""\s+"""), " ")
-                .trim()
+                .trim(' ', '.', '-')
 
             if (cleanName.length < 2 || Regex("""^\d+$""").matches(cleanName)) continue
 
@@ -141,9 +146,10 @@ object TjkReader {
             val s20 = cellAt(idxS20).trimEnd('.').toIntOrNull()
             val bestTime = parseTime(cellAt(idxBestTime))
             val gny = cellAt(idxGny).replace(",", ".").toDoubleOrNull()
-            val agf = agfRegex.find(cellAt(idxAgf))?.let {
+            val agfVals = agfRegex.findAll(cellAt(idxAgf)).mapNotNull {
                 (it.groupValues[1].ifBlank { it.groupValues[2] }).replace(",", ".").toDoubleOrNull()
-            }
+            }.filter { it in 0.01..100.0 }.toList()
+            val agf = if (agfVals.isNotEmpty()) agfVals.average() else null
 
             out.add(
                 ParsedHorseRow(
