@@ -148,7 +148,12 @@ object HubClient {
                                 fairProbPct = dto.fairProbPct
                             )
                         }
-                        val firstOpening = h.sites.values.firstNotNullOfOrNull { it.openingOdds }
+                        val matchedSites = h.sites.values.filter {
+                            (it.openingOdds ?: 0.0) > 1.0 && (it.liveOdds ?: 0.0) > 1.0
+                        }
+                        val avgOpening = if (matchedSites.isNotEmpty()) {
+                            matchedSites.mapNotNull { it.openingOdds }.average()
+                        } else null
                         val liveOddsList = h.sites.values.mapNotNull { it.liveOdds?.takeIf { o -> o > 1.0 } }
                         val avgLiveOdds = if (liveOddsList.isNotEmpty()) liveOddsList.average() else null
 
@@ -163,7 +168,7 @@ object HubClient {
                             daysSinceLast = h.daysSinceLast,
                             bestTimeSec = h.bestTimeSec,
                             s20Score = h.s20Score,
-                            openingOdds = firstOpening,
+                            openingOdds = avgOpening,
                             marketOdds = avgLiveOdds,
                             marketAgfPct = h.marketConsensusPct,
                             owner = h.owner,
