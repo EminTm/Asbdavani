@@ -64,6 +64,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -75,11 +76,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.asbai.predictor.model.RiskProfile
+import com.asbai.predictor.ui.components.HubRacesCard
 import com.asbai.predictor.ui.components.PredictionResultView
+import com.asbai.predictor.ui.components.SettingsGuideCard
 import com.asbai.predictor.util.AppUpdateInfo
 import com.asbai.predictor.util.PdfExporter
 import com.asbai.predictor.viewmodel.AppTab
@@ -96,11 +101,36 @@ private val QUICK_SITES = listOf(
 
 private val SNIFFER_JS = """
     (function() {
+        window.__capturedRacePayloads = window.__capturedRacePayloads || [];
         if (window.__raceSnifferInstalled) return;
         window.__raceSnifferInstalled = true;
-        window.__capturedRacePayloads = [];
+        window.__lastSniffUrl = window.location.href;
+        function resetIfUrlChanged() {
+            if (window.location.href !== window.__lastSniffUrl) {
+                window.__lastSniffUrl = window.location.href;
+                window.__capturedRacePayloads = [];
+            }
+        }
+        var origPush = history.pushState;
+        if (origPush) {
+            history.pushState = function() {
+                var r = origPush.apply(this, arguments);
+                resetIfUrlChanged();
+                return r;
+            };
+        }
+        var origReplace = history.replaceState;
+        if (origReplace) {
+            history.replaceState = function() {
+                var r = origReplace.apply(this, arguments);
+                resetIfUrlChanged();
+                return r;
+            };
+        }
+        window.addEventListener("popstate", resetIfUrlChanged);
         function maybeSave(text) {
             try {
+                resetIfUrlChanged();
                 if (!text || text.length < 50 || text.length > 350000) return;
                 var l = text.toLowerCase();
                 if (l.indexOf("horse")!==-1 || l.indexOf("runner")!==-1 || l.indexOf("jockey")!==-1 ||
@@ -108,7 +138,7 @@ private val SNIFFER_JS = """
                     l.indexOf("pool")!==-1 || l.indexOf("percent")!==-1 || l.indexOf("amount")!==-1 ||
                     l.indexOf("اسب")!==-1 || l.indexOf("درصد")!==-1 || l.indexOf("ضریب")!==-1) {
                     window.__capturedRacePayloads.push(text);
-                    if (window.__capturedRacePayloads.length > 10) window.__capturedRacePayloads.shift();
+                    if (window.__capturedRacePayloads.length > 6) window.__capturedRacePayloads.shift();
                 }
             } catch (e) {}
         }
@@ -157,7 +187,10 @@ fun MainScreen(viewModel: MainViewModel) {
         topBar = {
             TopAppBar(
                 title = { Text("تحلیلگر حرفه‌ای اسبدوانی", fontWeight = FontWeight.Bold) },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.primary, titleContentColor = MaterialTheme.colorScheme.onPrimary)
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = MaterialTheme.colorScheme.onPrimary
+                )
             )
         },
         bottomBar = {
@@ -169,17 +202,34 @@ fun MainScreen(viewModel: MainViewModel) {
                         AppTab.HISTORY -> Icons.Default.History
                         AppTab.SETTINGS -> Icons.Default.Tune
                     }
-                    NavigationBarItem(selected = state.selectedTab == tab, onClick = { viewModel.selectTab(tab) }, icon = { Icon(icon, tab.title) }, label = { Text(tab.title) })
+                    NavigationBarItem(
+                        selected = state.selectedTab == tab,
+                        onClick = { viewModel.selectTab(tab) },
+                        icon = { Icon(icon, tab.title) },
+                        label = { Text(tab.title) }
+                    )
                 }
             }
         }
     ) { innerPadding ->
         Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            state.availableUpdate?.let { u -> UpdateAvailableBanner(u, state.isDownloadingUpdate, state.updateDownloadProgress, { viewModel.installAvailableUpdate() }, { viewModel.dismissUpdateBanner() }) }
+            state.availableUpdate?.let { u ->
+                UpdateAvailableBanner(
+                    u,
+                    state.isDownloadingUpdate,
+                    state.updateDownloadProgress,
+                    { viewModel.installAvailableUpdate() },
+                    { viewModel.dismissUpdateBanner() }
+                )
+            }
             StatusBanners(state.statusMessage, state.errorMessage) { viewModel.clearMessages() }
             when (state.selectedTab) {
                 AppTab.PREDICT -> PredictTab(state, viewModel)
-                AppTab.BROWSER -> LiveBrowserTab(state.urlInput, { viewModel.updateUrlInput(it) }, { t, u, x -> viewModel.onWebViewExtracted(t, u, x) })
+                AppTab.BROWSER -> LiveBrowserTab(
+                    state.urlInput,
+                    { viewModel.updateUrlInput(it) },
+                    { t, u, x -> viewModel.onWebViewExtracted(t, u, x) }
+                )
                 AppTab.HISTORY -> HistoryTab(state, viewModel)
                 AppTab.SETTINGS -> CalibrationTab(state, viewModel)
             }
@@ -188,11 +238,29 @@ fun MainScreen(viewModel: MainViewModel) {
 }
 
 @Composable
-private fun UpdateAvailableBanner(update: AppUpdateInfo, isDownloading: Boolean, progress: Int, onInstallClick: () -> Unit, onDismiss: () -> Unit) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+private fun UpdateAvailableBanner(
+    update: AppUpdateInfo,
+    isDownloading: Boolean,
+    progress: Int,
+    onInstallClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("نسخه جدید ${update.versionName} آماده است!", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "نسخه جدید ${update.versionName} آماده است!",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
                 if (!isDownloading) {
                     Button(onClick = onInstallClick) { Text("نصب آپدیت") }
                     IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "بستن") }
@@ -213,10 +281,17 @@ private fun StatusBanners(statusMessage: String?, errorMessage: String?, onDismi
     val isErr = errorMessage != null
     ElevatedCard(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-        colors = CardDefaults.elevatedCardColors(containerColor = if (isErr) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer)
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = if (isErr) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer
+        )
     ) {
         Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(msg, color = if (isErr) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            Text(
+                msg,
+                color = if (isErr) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f)
+            )
             IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "بستن") }
         }
     }
@@ -230,56 +305,20 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
     var showRawData by remember { mutableStateOf(false) }
     var showNotes by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        HubRacesCard(
+            races = state.hubRaces,
+            selectedRaceId = state.selectedHubRaceId,
+            selectedDate = state.selectedHubDate,
+            isLoading = state.isLoadingHub,
+            onSelectDate = { viewModel.selectHubDate(it) },
+            onRefresh = { viewModel.refreshHubRaces(false) },
+            onSelectRace = { viewModel.selectHubRace(it) }
+        )
 
-        // کارت مخزن زنده کلودفلر
-        ElevatedCard(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.elevatedCardColors(containerColor = Color(0xFFE8F3EE))
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("📡 مخزن آنلاین کورس‌ها (کلودفلر)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color(0xFF0A4D2E))
-                    TextButton(onClick = { viewModel.refreshHubRaces(false) }, enabled = !state.isLoadingHub) {
-                        if (state.isLoadingHub) {
-                            CircularProgressIndicator(Modifier.width(16.dp).height(16.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                        } else {
-                            Icon(Icons.Default.Refresh, null, modifier = Modifier.width(18.dp).height(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                        }
-                        Text("بروزرسانی")
-                    }
-                }
-
-                if (state.hubRaces.isEmpty()) {
-                    Text(
-                        text = if (state.isLoadingHub) "در حال دریافت لیست کورس‌های امروز..." else "کورس فعالی برای امروز از مخزن بارگذاری نشد. روی بروزرسانی بزنید یا از مرورگر سایت استفاده کنید.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF3A5A4B)
-                    )
-                } else {
-                    Text("یک کورس را انتخاب کنید تا هم تحلیل مدل برنامه و هم درصد سایت‌ها نمایش داده شود:", style = MaterialTheme.typography.labelSmall, color = Color(0xFF2B4C3E))
-                    Spacer(Modifier.height(6.dp))
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        state.hubRaces.forEach { race ->
-                            val timeSuffix = if (race.startTime.isNotBlank()) " (${race.startTime})" else ""
-                            FilterChip(
-                                selected = state.selectedHubRaceId == race.id,
-                                onClick = { viewModel.selectHubRace(race.id) },
-                                label = { Text("${race.track} — دور ${race.raceNumber}$timeSuffix") }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // کارت دریافت مستقیم / مرورگر سایت (تاشو برای خلوت بودن صفحه)
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(
@@ -292,24 +331,54 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
                 }
                 if (showManualSite) {
                     Spacer(Modifier.height(8.dp))
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        QUICK_SITES.forEach { (label, siteUrl) -> SuggestionChip(onClick = { viewModel.updateUrlInput(siteUrl) }, label = { Text(label) }) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        QUICK_SITES.forEach { (label, siteUrl) ->
+                            SuggestionChip(onClick = { viewModel.updateUrlInput(siteUrl) }, label = { Text(label) })
+                        }
                     }
                     Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(value = state.urlInput, onValueChange = { viewModel.updateUrlInput(it) }, label = { Text("آدرس صفحه مسابقات") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        OutlinedTextField(
+                            value = state.urlInput,
+                            onValueChange = { viewModel.updateUrlInput(it) },
+                            label = { Text("آدرس صفحه مسابقات") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { viewModel.fetchFromSite() }, enabled = !state.isFetchingSite && !state.isAnalyzing, modifier = Modifier.weight(1f)) {
-                            if (state.isFetchingSite) { CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(8.dp)) }
+                        Button(
+                            onClick = { viewModel.fetchFromSite() },
+                            enabled = !state.isFetchingSite && !state.isAnalyzing,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (state.isFetchingSite) {
+                                CircularProgressIndicator(
+                                    Modifier.width(18.dp).height(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Text("دریافت مستقیم")
                         }
                         OutlinedButton(onClick = { viewModel.selectTab(AppTab.BROWSER) }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Language, null); Spacer(Modifier.width(6.dp)); Text("مرورگر سایت")
+                            Icon(Icons.Default.Language, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("مرورگر سایت")
                         }
                     }
                     if (state.needsWebViewHint) {
                         Spacer(Modifier.height(8.dp))
-                        Text("برای سایت‌های جدول‌دار از دکمه «مرورگر سایت» وارد شوید و دکمه استخراج را لمس کنید.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            "برای سایت‌های جدول‌دار از دکمه «مرورگر سایت» وارد شوید و دکمه استخراج را لمس کنید.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
@@ -320,21 +389,29 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
                 Text("انتخاب کورس / دورِ پیداشده:", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
                 Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    state.raceSections.forEachIndexed { idx, sec -> FilterChip(selected = state.selectedSectionIndex == idx, onClick = { viewModel.selectRaceSection(idx) }, label = { Text(sec.label) }) }
+                    state.raceSections.forEachIndexed { idx, sec ->
+                        FilterChip(selected = state.selectedSectionIndex == idx, onClick = { viewModel.selectRaceSection(idx) }, label = { Text(sec.label) })
+                    }
                 }
             }
         }
 
         if (state.discoveredLinks.isNotEmpty()) {
             Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                state.discoveredLinks.forEach { link -> AssistChip(onClick = { viewModel.fetchFromSite(link.url) }, label = { Text(link.title) }, leadingIcon = { Icon(Icons.Default.Link, null) }) }
+                state.discoveredLinks.forEach { link ->
+                    AssistChip(onClick = { viewModel.fetchFromSite(link.url) }, label = { Text(link.title) }, leadingIcon = { Icon(Icons.Default.Link, null) })
+                }
             }
         }
 
         if (state.raceDataInput.isNotBlank() || showRawData) {
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth().clickable { showRawData = !showRawData }, horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { showRawData = !showRawData },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text("داده‌های استخراج‌شده دستی (${state.raceDataInput.length} کاراکتر)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                         Icon(if (showRawData) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
                     }
@@ -347,7 +424,14 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
                             if (state.raceDataInput.isNotEmpty()) TextButton(onClick = { viewModel.updateRaceDataInput("") }) { Text("پاک کردن") }
                         }
                         Spacer(Modifier.height(6.dp))
-                        OutlinedTextField(value = state.raceDataInput, onValueChange = { viewModel.updateRaceDataInput(it) }, label = { Text("متن یا جدول...") }, minLines = 4, maxLines = 8, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(
+                            value = state.raceDataInput,
+                            onValueChange = { viewModel.updateRaceDataInput(it) },
+                            label = { Text("متن یا جدول...") },
+                            minLines = 4,
+                            maxLines = 8,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                     if (state.raceDataInput.isNotBlank() && state.ingestSecret.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
@@ -362,19 +446,30 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
 
         OutlinedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp)) {
-                Row(modifier = Modifier.fillMaxWidth().clickable { showNotes = !showNotes }, horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { showNotes = !showNotes },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text("یادداشت شرایط پیست یا اخبار (اختیاری)", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     Icon(if (showNotes) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
                 }
                 if (showNotes || state.newsNotesInput.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(value = state.newsNotesInput, onValueChange = { viewModel.updateNewsNotes(it) }, label = { Text("مثلاً: پیست گل‌آلود است...") }, minLines = 2, maxLines = 3, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = state.newsNotesInput,
+                        onValueChange = { viewModel.updateNewsNotes(it) },
+                        label = { Text("مثلاً: پیست گل‌آلود است...") },
+                        minLines = 2,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
 
         Button(
-            onClick = { viewModel.analyzeCurrentRace() },
+            onClick = { viewModel.analyzeCurrentRace(saveToHistory = true) },
             enabled = !state.isAnalyzing && (state.activeHubContext != null || state.raceDataInput.isNotBlank() || state.rawPayloadWithJson.isNotBlank()),
             modifier = Modifier.fillMaxWidth().height(52.dp)
         ) {
@@ -399,7 +494,11 @@ private fun PredictTab(state: MainUiState, viewModel: MainViewModel) {
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun LiveBrowserTab(initialUrl: String, onUrlChanged: (String) -> Unit, onExtractAndPredict: (title: String, url: String, extractedText: String) -> Unit) {
+private fun LiveBrowserTab(
+    initialUrl: String,
+    onUrlChanged: (String) -> Unit,
+    onExtractAndPredict: (title: String, url: String, extractedText: String) -> Unit
+) {
     var webView by remember { mutableStateOf<WebView?>(null) }
     var currentUrl by remember { mutableStateOf(initialUrl.ifBlank { "https://asbdavani.app/racecards" }) }
     var urlBarText by remember { mutableStateOf(currentUrl) }
@@ -416,13 +515,30 @@ private fun LiveBrowserTab(initialUrl: String, onUrlChanged: (String) -> Unit, o
             Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { if (webView?.canGoBack() == true) webView?.goBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "عقب") }
                 IconButton(onClick = { webView?.reload() }) { Icon(Icons.Default.Refresh, "رفرش") }
-                OutlinedTextField(value = urlBarText, onValueChange = { urlBarText = it }, singleLine = true, placeholder = { Text("آدرس سایت...") }, modifier = Modifier.weight(1f))
+                Box(modifier = Modifier.weight(1f)) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        OutlinedTextField(
+                            value = urlBarText,
+                            onValueChange = { urlBarText = it },
+                            singleLine = true,
+                            placeholder = { Text("https://...") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
                 Spacer(Modifier.width(4.dp))
                 TextButton(onClick = { navigateTo(urlBarText) }) { Text("برو", fontWeight = FontWeight.Bold) }
             }
-            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 QUICK_SITES.forEach { (label, siteUrl) ->
-                    FilterChip(selected = currentUrl.contains(siteUrl.removePrefix("https://").substringBefore("/")), onClick = { navigateTo(siteUrl) }, label = { Text(label) })
+                    FilterChip(
+                        selected = currentUrl.contains(siteUrl.removePrefix("https://").substringBefore("/")),
+                        onClick = { navigateTo(siteUrl) },
+                        label = { Text(label) }
+                    )
                 }
             }
             if (progress in 1..99) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
@@ -437,7 +553,10 @@ private fun LiveBrowserTab(initialUrl: String, onUrlChanged: (String) -> Unit, o
                         settings.loadWithOverviewMode = true; settings.useWideViewPort = true
                         settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
                         webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) { view?.evaluateJavascript(SNIFFER_JS, null) }
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                view?.evaluateJavascript("window.__capturedRacePayloads = [];", null)
+                                view?.evaluateJavascript(SNIFFER_JS, null)
+                            }
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 view?.evaluateJavascript(SNIFFER_JS, null)
                                 CookieManager.getInstance().flush()
@@ -530,8 +649,12 @@ private fun HistoryTab(state: MainUiState, viewModel: MainViewModel) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(item.report.raceSummary.ifBlank { "گزارش مسابقه" }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(4.dp))
-                        item.report.topThree.firstOrNull()?.let { top -> Text("پیش‌بینی اول: #${top.number} ${top.horseName} (${top.winProbability}٪)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
-                        if (item.report.actualWinnerName.isNotBlank()) Text("🏆 برنده واقعی: ${item.report.actualWinnerName}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF1B5E20), fontWeight = FontWeight.Bold)
+                        item.report.topThree.firstOrNull()?.let { top ->
+                            Text("پیش‌بینی اول: #${top.number} ${top.horseName} (${top.winProbability}٪)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                        if (item.report.actualWinnerName.isNotBlank()) {
+                            Text("🏆 برنده واقعی: ${item.report.actualWinnerName}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF1B5E20), fontWeight = FontWeight.Bold)
+                        }
                         Spacer(Modifier.height(2.dp))
                         Text(item.timestamp, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -549,26 +672,33 @@ private fun CalibrationTab(state: MainUiState, viewModel: MainViewModel) {
     var hubUrlInput by remember(state.hubUrl) { mutableStateOf(state.hubUrl) }
     var secretInput by remember(state.ingestSecret) { mutableStateOf(state.ingestSecret) }
 
-    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        SettingsGuideCard()
+
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text("📡 اتصال به مخزن کلودفلر (Hub)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = hubUrlInput,
-                    onValueChange = { hubUrlInput = it },
-                    label = { Text("آدرس ورکر کلودفلر") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = secretInput,
-                    onValueChange = { secretInput = it },
-                    label = { Text("رمز ارسال دیتا (INGEST_SECRET - اختیاری)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    OutlinedTextField(
+                        value = hubUrlInput,
+                        onValueChange = { hubUrlInput = it },
+                        label = { Text("آدرس ورکر کلودفلر") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = secretInput,
+                        onValueChange = { secretInput = it },
+                        label = { Text("رمز ارسال دیتا (INGEST_SECRET - اختیاری)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 Button(onClick = { viewModel.saveHubSettings(hubUrlInput, secretInput) }, modifier = Modifier.fillMaxWidth()) {
                     Text("ذخیره تنظیمات مخزن و تست اتصال")
@@ -584,7 +714,8 @@ private fun CalibrationTab(state: MainUiState, viewModel: MainViewModel) {
                         Text("نسخه فعلی: ${state.currentVersionName}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     OutlinedButton(onClick = { viewModel.checkForAppUpdate(false) }, enabled = !state.isCheckingUpdate && !state.isDownloadingUpdate) {
-                        Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(6.dp)); Text(if (state.isCheckingUpdate) "در حال بررسی..." else "بررسی آپدیت")
+                        Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(6.dp))
+                        Text(if (state.isCheckingUpdate) "در حال بررسی..." else "بررسی آپدیت")
                     }
                 }
                 state.availableUpdate?.let { upd ->
@@ -596,7 +727,10 @@ private fun CalibrationTab(state: MainUiState, viewModel: MainViewModel) {
             }
         }
 
-        ElevatedCard(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+        ElevatedCard(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+        ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text("📊 آمار دقت موتور خودآموز", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
@@ -629,7 +763,10 @@ private fun CalibrationTab(state: MainUiState, viewModel: MainViewModel) {
                 Text("استراتژی پیش‌بینی", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 RiskProfile.entries.forEach { profile ->
-                    Row(modifier = Modifier.fillMaxWidth().clickable { selectedRisk = profile }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { selectedRisk = profile }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         RadioButton(selected = selectedRisk == profile, onClick = { selectedRisk = profile })
                         Spacer(Modifier.width(6.dp)); Text(profile.label, style = MaterialTheme.typography.bodyMedium)
                     }
