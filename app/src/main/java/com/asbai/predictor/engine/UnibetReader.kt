@@ -37,7 +37,7 @@ object UnibetReader {
 
         for (block in jsonBlocks) {
             val kambi = tryParseKambiJson(block)
-            if (kambi != null && kambi.size > bestHorses.size) {
+            if (kambi != null && kambi.size >= bestHorses.size) {
                 bestHorses = kambi
                 sourceLabel = "موتور اختصاصی Unibet JSON (${bestHorses.size} اسب ✅)"
             }
@@ -59,9 +59,9 @@ object UnibetReader {
         if (headerIndices.size < 2) return emptyList()
 
         val firstHeader = headerIndices.first()
-        val footerIdx = lines.indexOfFirst {
-            lines.indexOf(it) > firstHeader && it.startsWith("Wat kost gokken", true)
-        }.takeIf { it > firstHeader } ?: lines.size
+        val footerIdx = ((firstHeader + 1) until lines.size)
+            .firstOrNull { lines[it].startsWith("Wat kost gokken", true) }
+            ?: lines.size
 
         val out = mutableListOf<ParsedHorseRow>()
         for (hPos in headerIndices.indices) {
@@ -82,7 +82,7 @@ object UnibetReader {
             var trainer = ""
             var weightKg: Double? = null
             var isNonRunner = false
-            val oddsList = mutableListOf<Double>()
+            var winOdds: Double? = null
 
             for (k in (idx + 1) until nextIdx) {
                 val ln = lines[k]
@@ -109,8 +109,10 @@ object UnibetReader {
                     val kgVal = kgMatch?.groupValues?.get(1)?.toDoubleOrNull()
                     if (kgVal != null && kgVal in 40.0..75.0) weightKg = kgVal
                 }
-                val od = parseOddsToken(ln)
-                if (od != null && od > 1.0) oddsList.add(od)
+                if (winOdds == null) {
+                    val od = parseOddsToken(ln)
+                    if (od != null && od > 1.0) winOdds = od
+                }
             }
 
             if (isNonRunner) continue
@@ -122,8 +124,8 @@ object UnibetReader {
                     horseName = horseName.take(45),
                     weightKg = weightKg,
                     recentDigits = recentDigits,
-                    openingOdds = oddsList.firstOrNull(),
-                    marketOdds = oddsList.lastOrNull(),
+                    openingOdds = null,
+                    marketOdds = winOdds,
                     trainer = trainer,
                     jockey = jockey
                 )
@@ -154,7 +156,7 @@ object UnibetReader {
         var i = startIdx
         while (i < lines.size) {
             val odds = parseOddsToken(lines[i])
-            if (odds == null) { i++; continue }
+            if (odds == null || odds <= 1.0) { i++; continue }
 
             val winFrom = maxOf(blockStart, i - 10)
             var number: String? = null
@@ -174,10 +176,7 @@ object UnibetReader {
 
             if (horseName.isNotBlank() && out.none { it.horseName.equals(horseName, true) }) {
                 val joined = lines.subList(winFrom, i).joinToString(" ")
-                val blockOdds = mutableListOf(odds)
-                while (i + 1 < lines.size) {
-                    val nextOd = parseOddsToken(lines[i + 1]) ?: break
-                    if (nextOd > 1.0) blockOdds.add(nextOd)
+                while (i + 1 < lines.size && parseOddsToken(lines[i + 1]) != null) {
                     i++
                 }
                 out.add(
@@ -185,8 +184,8 @@ object UnibetReader {
                         number = number ?: (out.size + 1).toString(),
                         horseName = horseName.take(45),
                         weightKg = weightKgRegex.find(joined)?.value?.toDoubleOrNull(),
-                        openingOdds = blockOdds.firstOrNull()?.takeIf { it > 1.0 },
-                        marketOdds = blockOdds.lastOrNull()?.takeIf { it > 1.0 },
+                        openingOdds = null,
+                        marketOdds = odds,
                         trainer = trainer,
                         jockey = jockey
                     )
@@ -210,9 +209,10 @@ object UnibetReader {
                 if (outcomes.length() < 2) continue
                 val tn = bo.optJSONObject("betOfferType")?.optString("name").orEmpty().lowercase()
                 val cn = bo.optJSONObject("criterion")?.optString("label").orEmpty().lowercase()
-                val isWin = "win" in tn || "winnaar" in tn || "vinnare" in tn || "win" in cn
-                val notH2H = "head" !in tn && "match" !in tn && "top" !in cn
-                val score = outcomes.length() + (if (isWin) 100 else 0) + (if (notH2H) 20 else 0)
+                val isWin = "win" in tn || "winnaar" in tn || "vinnare" in tn || "winner" in cn
+                val isPlaceOrSpecial = "place" in tn || "plaats" in tn || "show" in tn || "each" in tn ||
+                    "head" in tn || "match" in tn || "top" in cn || "plaats" in cn || "place" in cn
+                val score = outcomes.length() + (if (isWin && !isPlaceOrSpecial) 100 else 0) + (if (!isPlaceOrSpecial) 20 else -50)
                 if (score > bestScore) { bestScore = score; bestOutcomes = outcomes }
             }
             val outcomes = bestOutcomes ?: return@runCatching null
@@ -227,7 +227,7 @@ object UnibetReader {
                 val num = if (rawNum.isNotBlank() && rawNum.length <= 3) rawNum else (horses.size + 1).toString()
                 val rawOdds = o.optDouble("odds", 0.0)
                 val decOdds = if (rawOdds >= 100.0) rawOdds / 1000.0 else if (rawOdds > 1.0) rawOdds else null
-                horses.add(ParsedHorseRow(num, o.optInt("draw", 0).takeIf { it in 1..30 }, name.take(45), openingOdds = decOdds, marketOdds = decOdds))
+                horses.add(ParsedHorseRow(num, o.optInt("draw", 0).takeIf { it in 1..30 }, name.take(45), openingOdds = null, marketOdds = decOdds))
             }
             if (horses.size >= 2) horses else null
         }.getOrNull()
