@@ -28,7 +28,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -38,6 +40,11 @@ enum class AppTab(val title: String) {
     BROWSER("مرورگر سایت"),
     HISTORY("تاریخچه"),
     SETTINGS("کالیبراسیون")
+}
+
+private fun dateWithOffset(offsetDays: Int = 0): String {
+    val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, offsetDays) }
+    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
 }
 
 data class MainUiState(
@@ -57,6 +64,7 @@ data class MainUiState(
     val needsWebViewHint: Boolean = false,
     val hubUrl: String = SettingsRepository.DEFAULT_HUB_URL,
     val ingestSecret: String = "",
+    val selectedHubDate: String = dateWithOffset(0),
     val hubRaces: List<HubRaceSummary> = emptyList(),
     val selectedHubRaceId: String? = null,
     val isLoadingHub: Boolean = false,
@@ -100,12 +108,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshHubRaces(silent = true)
     }
 
+    fun selectHubDate(dateStr: String) {
+        _uiState.update { it.copy(selectedHubDate = dateStr, selectedHubRaceId = null) }
+        refreshHubRaces(silent = false)
+    }
+
     fun refreshHubRaces(silent: Boolean = false) {
-        val url = _uiState.value.hubUrl
-        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val state = _uiState.value
+        val url = state.hubUrl
+        val dateStr = state.selectedHubDate
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingHub = true, errorMessage = if (silent) it.errorMessage else null) }
-            HubClient.fetchRaces(url, today).fold(
+            HubClient.fetchRaces(url, dateStr).fold(
                 onSuccess = { races ->
                     _uiState.update {
                         it.copy(
@@ -130,7 +144,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectHubRace(raceId: String) {
         val url = _uiState.value.hubUrl
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingHub = true, selectedHubRaceId = raceId, errorMessage = null, statusMessage = "در حال دریافت دیتای کورس و درصد سایت‌ها...") }
+            _uiState.update {
+                it.copy(
+                    isLoadingHub = true,
+                    selectedHubRaceId = raceId,
+                    errorMessage = null,
+                    statusMessage = "در حال دریافت دیتای کورس و درصد سایت‌ها..."
+                )
+            }
             HubClient.fetchRaceDetail(url, raceId).fold(
                 onSuccess = { loaded ->
                     _uiState.update {
@@ -144,11 +165,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             raceSections = emptyList()
                         )
                     }
-                    analyzeCurrentRace()
+                    analyzeCurrentRace(saveToHistory = true)
                 },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(isLoadingHub = false, errorMessage = err.message ?: "خطا در دریافت کورس از مخزن", statusMessage = null)
+                        it.copy(
+                            isLoadingHub = false,
+                            errorMessage = err.message ?: "خطا در دریافت کورس از مخزن",
+                            statusMessage = null
+                        )
                     }
                 }
             )
@@ -179,7 +204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val today = dateWithOffset(0)
             val urlLower = state.urlInput.lowercase(Locale.US)
             val sourceName = when {
                 "unibet" in urlLower -> "unibet"
@@ -187,15 +212,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "asbdavani" in urlLower -> "asbdavani_live"
                 else -> "webview"
             }
-            val raceNum = Regex("""(?:دور|Race|Ko[sş]u)\s*(\d+)""", RegexOption.IGNORE_CASE)
-                .find(ctx.raceTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-            val trackRaw = ctx.raceTitle.substringBefore("—").trim().take(35).ifBlank { sourceName }
-            val trackSlug = trackRaw.lowercase(Locale.US).replace(Regex("""[^a-z0-9]+"""), "_").trim('_').ifBlank { sourceName }
+
+            val raceNum = Regex("""(\d+)\.\s*Ko[sş]u""", RegexOption.IGNORE_CASE).find(ctx.raceTitle)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""(?:دور|Race|Ko[sş]u)\s*(\d+)""", RegexOption.IGNORE_CASE).find(ctx.raceTitle)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""[?&]round=(\d+)""", RegexOption.IGNORE_CASE).find(state.urlInput)?.groupValues?.get(1)?.toIntOrNull()
+                ?: 1
+
+            val sehirFromUrl = Regex("""SehirAdi=([^&]+)""", RegexOption.IGNORE_CASE)
+                .find(state.urlInput)?.groupValues?.get(1)
+                ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+                ?.replace("+", " ")?.trim()
+
+            val trackRaw = sehirFromUrl?.takeIf { it.isNotBlank() }
+                ?: ctx.raceTitle.substringBefore("—").trim().take(35).ifBlank { sourceName }
+
+            val asbCardId = Regex("""/racecards/([a-zA-Z0-9]{10,})""").find(state.urlInput)?.groupValues?.get(1)
+            val raceId = if ("asbdavani" in urlLower && asbCardId != null) {
+                "${today}_asb_${asbCardId.take(10)}_r${raceNum}"
+            } else {
+                val trackSlug = slugifyTr(trackRaw).ifBlank { sourceName }
+                "${today}_${trackSlug}_r${raceNum}"
+            }
 
             val ingestPayload = HubIngestPayload(
-                raceId = "${today}_${trackSlug}_r${raceNum}",
+                raceId = raceId,
                 raceDate = today,
-                track = trackRaw,
+                track = trackRaw.take(35),
                 raceNumber = raceNum,
                 title = ctx.raceTitle,
                 distanceMeters = ctx.distanceMeters,
@@ -224,7 +266,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             HubClient.ingestRace(state.hubUrl, state.ingestSecret, ingestPayload).fold(
                 onSuccess = {
-                    _uiState.update { it.copy(isSyncingToHub = false, statusMessage = "✅ با موفقیت به مخزن کلودفلر ارسال شد (${ctx.horses.size} اسب از $sourceName).") }
+                    _uiState.update {
+                        it.copy(
+                            isSyncingToHub = false,
+                            selectedHubDate = today,
+                            statusMessage = "✅ با موفقیت به مخزن کلودفلر ارسال شد (${ctx.horses.size} اسب از $sourceName)."
+                        )
+                    }
                     refreshHubRaces(silent = true)
                 },
                 onFailure = { err ->
@@ -232,6 +280,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
         }
+    }
+
+    private fun slugifyTr(s: String): String {
+        return s.replace("\u0307", "")
+            .replace('İ', 'i').replace('I', 'i').replace('ı', 'i')
+            .replace('Ş', 's').replace('ş', 's')
+            .replace('Ğ', 'g').replace('ğ', 'g')
+            .replace('Ü', 'u').replace('ü', 'u')
+            .replace('Ö', 'o').replace('ö', 'o')
+            .replace('Ç', 'c').replace('ç', 'c')
+            .lowercase(Locale.US)
+            .replace(Regex("""[^a-z0-9]+"""), "_")
+            .trim('_')
     }
 
     fun checkForAppUpdate(silent: Boolean = false) {
@@ -303,7 +364,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectRaceSection(index: Int) {
         if (index !in _uiState.value.raceSections.indices) return
         _uiState.update { it.copy(selectedSectionIndex = index, scratchedKeys = emptySet(), activeHubContext = null, selectedHubRaceId = null) }
-        analyzeCurrentRace()
+        analyzeCurrentRace(saveToHistory = true)
     }
 
     fun toggleScratchHorse(number: String, horseName: String) {
@@ -311,7 +372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _uiState.value.scratchedKeys.toMutableSet()
         if (key in cur) cur.remove(key) else cur.add(key)
         _uiState.update { it.copy(scratchedKeys = cur) }
-        analyzeCurrentRace()
+        analyzeCurrentRace(saveToHistory = false)
     }
 
     fun fetchFromSite(customUrl: String? = null) {
@@ -345,7 +406,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             statusMessage = if (parsedCount >= 2) "اطلاعات دریافت شد ($parsedCount اسب)." else "جدول اسب‌ها با جاوااسکریپت لود می‌شود؛ از تب «مرورگر سایت» بازش کنید."
                         )
                     }
-                    if (parsedCount >= 2) analyzeCurrentRace()
+                    if (parsedCount >= 2) analyzeCurrentRace(saveToHistory = true)
                 },
                 onFailure = { err ->
                     _uiState.update { it.copy(isFetchingSite = false, errorMessage = err.message ?: "خطا در ارتباط با سایت", statusMessage = null) }
@@ -367,11 +428,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     needsWebViewHint = false, errorMessage = null
                 )
             }
-            analyzeCurrentRace()
+            analyzeCurrentRace(saveToHistory = true)
         }
     }
 
-    fun analyzeCurrentRace() {
+    fun analyzeCurrentRace(saveToHistory: Boolean = true) {
         val state = _uiState.value
         val hubCtx = state.activeHubContext
 
@@ -388,7 +449,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         scratchedKeys = state.scratchedKeys
                     )
                 }
-                handlePredictionResult(result, state.hubUrl, hubCtx.raceTitle)
+                handlePredictionResult(result, state.hubUrl, hubCtx.raceTitle, saveToHistory)
             }
             return
         }
@@ -406,26 +467,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = withContext(Dispatchers.Default) {
                 QuantPredictor.predict(sourcePayload, targetTitle, state.urlInput, state.weights, state.riskProfile, state.newsNotesInput, state.scratchedKeys)
             }
-            handlePredictionResult(result, state.urlInput, state.raceDataInput.take(300))
+            handlePredictionResult(result, state.urlInput, state.raceDataInput.take(300), saveToHistory)
         }
     }
 
     private fun handlePredictionResult(
         result: Result<com.asbai.predictor.engine.QuantPredictionOutput>,
         sourceUrl: String,
-        excerpt: String
+        excerpt: String,
+        saveToHistory: Boolean
     ) {
         result.fold(
             onSuccess = { out ->
                 val timeStr = SimpleDateFormat("yyyy/MM/dd - HH:mm", Locale.US).format(Date(System.currentTimeMillis()))
-                val id = UUID.randomUUID().toString()
-                val saved = SavedPrediction(id, timeStr, sourceUrl, excerpt, out.report, out.featureVectors)
-                repo.addHistory(saved)
+                val existingId = _uiState.value.currentPredictionId
+                val existingItem = if (!saveToHistory && existingId != null) {
+                    repo.getHistory().firstOrNull { it.id == existingId }
+                } else null
+
+                val targetId = if (existingItem != null) {
+                    val preservedReport = out.report.copy(actualWinnerName = existingItem.report.actualWinnerName)
+                    repo.updateHistoryItem(
+                        existingItem.copy(
+                            report = preservedReport,
+                            horseFeatures = out.featureVectors
+                        )
+                    )
+                    existingItem.id
+                } else {
+                    val newId = UUID.randomUUID().toString()
+                    repo.addHistory(SavedPrediction(newId, timeStr, sourceUrl, excerpt, out.report, out.featureVectors))
+                    newId
+                }
+
                 _uiState.update {
                     it.copy(
                         isAnalyzing = false,
                         currentReport = out.report,
-                        currentPredictionId = id,
+                        currentPredictionId = targetId,
                         livePreScores = out.report.preScores,
                         history = repo.getHistory(),
                         statusMessage = "تحلیل آماده شد (${out.report.horseAnalyses.size} اسب | ${out.report.extractionSource})"
