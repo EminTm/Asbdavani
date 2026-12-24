@@ -53,7 +53,7 @@ fun HubRacesCard(
     onRefresh: () -> Unit,
     onSelectRace: (String) -> Unit
 ) {
-    val dateOptions = remember {
+    val dateOptions = remember(selectedDate) {
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         listOf(-1 to "دیروز", 0 to "امروز", 1 to "فردا").map { (offset, label) ->
             val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, offset) }
