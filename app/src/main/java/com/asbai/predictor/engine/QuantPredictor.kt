@@ -106,7 +106,7 @@ object QuantPredictor {
             val baseMarket = if (marketProb != null) {
                 ((marketProb - (100.0 / fieldSize)) / 20.0)
             } else 0.0
-            val fMarket = (baseMarket + (steamRatio * 1.8)).coerceIn(-1.0, 1.0)
+            val fMarket = (baseMarket + (steamRatio * 1.6)).coerceIn(-1.0, 1.0)
 
             val features = listOf(fForm, fSpeed, fRating, fWeight, fFreshness, fDraw, fMarket)
             val techScore = (fForm * effWeights.formWeight) +
@@ -115,7 +115,7 @@ object QuantPredictor {
                 (fWeight * effWeights.weightDiffWeight) +
                 (fFreshness * effWeights.freshnessWeight) +
                 (fDraw * effWeights.drawWeight) +
-                (steamRatio * 0.65)
+                (steamRatio * 0.55)
             val totalScore = techScore + (fMarket * effWeights.marketWeight)
             val (winRate, placeRate) = extractWinPlaceRates(h)
 
@@ -214,9 +214,10 @@ object QuantPredictor {
                 else -> ""
             }
 
+            val isRealSteamer = c.steamRatio >= 0.14 && (c.steamOpeningOdds ?: 99.0) <= 20.0
             val marketBadge = when {
                 idx <= 1 && mRank != null && mRank <= 2 -> "🥇 طلایی (توافق مدل و سایت)"
-                c.steamRatio >= 0.08 -> "🔥 پول هوشمند (افت ضریب)"
+                isRealSteamer -> "🔥 پول هوشمند (افت ضریب)"
                 idx <= 2 && (e.edgePct ?: 0) >= 12 -> "🥈 نقره‌ای (شکار ارزش)"
                 else -> ""
             }
@@ -276,7 +277,7 @@ object QuantPredictor {
         }
 
         val darkHorse = enriched.drop(1)
-            .filter { (it.edgePct ?: 0) >= 12 || it.computed.steamRatio >= 0.08 || it.techProb >= 12 }
+            .filter { (it.edgePct ?: 0) >= 12 || it.computed.steamRatio >= 0.14 || it.techProb >= 12 }
             .maxByOrNull { (it.edgePct ?: 0) + (it.computed.steamRatio * 100).roundToInt() }
             ?.let { e ->
                 val c = e.computed
@@ -384,7 +385,7 @@ object QuantPredictor {
         val sitePairs = h.siteBreakdown.values.mapNotNull { info ->
             val op = info.openingOdds
             val lv = info.liveOdds
-            if (op != null && lv != null && op > 1.0 && lv > 1.0) op to lv else null
+            if (op != null && lv != null && op in 1.1..20.0 && lv > 1.0) op to lv else null
         }
         if (sitePairs.isNotEmpty()) {
             val avgRatio = sitePairs.map { (op, lv) -> ((op - lv) / op).coerceIn(-0.4, 0.4) }.average()
@@ -393,7 +394,7 @@ object QuantPredictor {
         }
         val op = h.openingOdds
         val lv = h.marketOdds
-        val ratio = if (op != null && lv != null && op > 1.0 && lv > 1.0) {
+        val ratio = if (op != null && lv != null && op in 1.1..20.0 && lv > 1.0) {
             ((op - lv) / op).coerceIn(-0.4, 0.4)
         } else 0.0
         return Triple(ratio, op, lv)
@@ -544,7 +545,7 @@ object QuantPredictor {
     }
 
     private fun buildHorseStrengths(c: ComputedHorse, f: List<Double>, edgePct: Int?, avgWeight: Double?, avgBestTime: Double?): List<String> = buildList {
-        if (c.steamRatio >= 0.08 && c.steamOpeningOdds != null && c.steamLiveOdds != null) {
+        if (c.steamRatio >= 0.14 && c.steamOpeningOdds != null && c.steamLiveOdds != null && c.steamOpeningOdds <= 20.0) {
             add("🔥 پول هوشمند: افت ضریب (${fmt1(c.steamOpeningOdds)} ← ${fmt1(c.steamLiveOdds)})")
         }
         if (c.horse.recentDigits.any { it == 1 }) {
@@ -562,7 +563,7 @@ object QuantPredictor {
     }.take(4)
 
     private fun buildHorseRisks(c: ComputedHorse, f: List<Double>): List<String> = buildList {
-        if (c.steamRatio <= -0.14 && c.steamOpeningOdds != null && c.steamLiveOdds != null) {
+        if (c.steamRatio <= -0.18 && c.steamOpeningOdds != null && c.steamLiveOdds != null && c.steamOpeningOdds <= 20.0) {
             add("افت اقبال بازار: افزایش ضریب (${fmt1(c.steamOpeningOdds)} ← ${fmt1(c.steamLiveOdds)})")
         }
         if (c.trendSlope >= 0.9) add("📉 روند نزولی در کورس‌های اخیر")
@@ -574,14 +575,17 @@ object QuantPredictor {
 
     private fun buildAnomalies(horses: List<ParsedHorseRow>, enriched: List<EnrichedHorse>, avgBestTime: Double?): List<AnomalySignal> {
         val list = mutableListOf<AnomalySignal>()
-        enriched.filter { it.computed.steamRatio >= 0.08 }.forEach { e ->
-            val h = e.computed.horse
-            val op = e.computed.steamOpeningOdds
-            val lv = e.computed.steamLiveOdds
-            if (op != null && lv != null) {
-                list.add(AnomalySignal("پول هوشمند (Steamer) روی #${h.number} ${h.horseName}", "هشدار بالا", "ضریب اسب از ${fmt1(op)} به ${fmt1(lv)} کاهش یافته است (ورود سرمایه جدی)."))
+        enriched.filter { it.computed.steamRatio >= 0.14 && (it.computed.steamOpeningOdds ?: 99.0) <= 20.0 }
+            .sortedByDescending { it.computed.steamRatio }
+            .take(2)
+            .forEach { e ->
+                val h = e.computed.horse
+                val op = e.computed.steamOpeningOdds
+                val lv = e.computed.steamLiveOdds
+                if (op != null && lv != null) {
+                    list.add(AnomalySignal("پول هوشمند (Steamer) روی #${h.number} ${h.horseName}", "هشدار بالا", "ضریب اسب از ${fmt1(op)} به ${fmt1(lv)} کاهش یافته است (ورود سرمایه جدی)."))
+                }
             }
-        }
         horses.filter { it.trainer.isNotBlank() }.groupBy { it.trainer.trim().lowercase() }.filter { it.value.size >= 2 }.forEach { (_, g) ->
             list.add(AnomalySignal("هم‌مربی در کورس (${g.first().trainer})", "نکته تاکتیکی", "حضور همزمان ${g.size} اسب: ${g.joinToString("، ") { "#${it.number} ${it.horseName}" }}"))
         }
