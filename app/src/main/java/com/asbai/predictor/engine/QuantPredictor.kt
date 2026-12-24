@@ -11,6 +11,7 @@ import com.asbai.predictor.model.RiskProfile
 import com.asbai.predictor.model.SavedPrediction
 import com.asbai.predictor.model.TopPick
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 
@@ -101,9 +102,7 @@ object QuantPredictor {
             val fDraw = computeDrawFeature(drawPct)
 
             val marketProb = normalizedMarketProbs[idx]
-            val steamRatio = if (h.openingOdds != null && h.marketOdds != null && h.openingOdds > 1.0) {
-                ((h.openingOdds - h.marketOdds) / h.openingOdds).coerceIn(-0.4, 0.4)
-            } else 0.0
+            val (steamRatio, steamOpen, steamLive) = computeSteamInfo(h)
             val baseMarket = if (marketProb != null) {
                 ((marketProb - (100.0 / fieldSize)) / 20.0)
             } else 0.0
@@ -120,11 +119,26 @@ object QuantPredictor {
             val totalScore = techScore + (fMarket * effWeights.marketWeight)
             val (winRate, placeRate) = extractWinPlaceRates(h)
 
-            ComputedHorse(h, features, techScore, totalScore, drawPct, marketProb, winRate, placeRate, trendSlopes[idx], steamRatio)
+            ComputedHorse(
+                horse = h,
+                features = features,
+                techScore = techScore,
+                totalScore = totalScore,
+                drawPct = drawPct,
+                marketProb = marketProb,
+                winRate = winRate,
+                placeRate = placeRate,
+                trendSlope = trendSlopes[idx],
+                steamRatio = steamRatio,
+                steamOpeningOdds = steamOpen,
+                steamLiveOdds = steamLive
+            )
         }
 
-        val winProbs = softmaxPercents(computed.map { it.totalScore }, temp = 1.10)
-        val techProbs = softmaxPercents(computed.map { it.techScore }, temp = 1.10)
+        val winExact = softmaxExact(computed.map { it.totalScore }, temp = 1.10)
+        val techExact = softmaxExact(computed.map { it.techScore }, temp = 1.10)
+        val winProbs = roundPercentsTo100(winExact)
+        val techProbs = roundPercentsTo100(techExact)
 
         val marketRankedKeys = computed
             .filter { it.marketProb != null }
@@ -135,14 +149,15 @@ object QuantPredictor {
         val enriched = computed.mapIndexed { idx, c ->
             val wp = winProbs[idx]
             val tp = techProbs[idx]
-            val fairOdds = ((100.0 / wp) * 10.0).roundToInt() / 10.0
+            val wpExact = winExact[idx].coerceAtLeast(0.5)
+            val fairOdds = ((100.0 / wpExact) * 10.0).roundToInt() / 10.0
             val minValueOdds = (fairOdds * 1.15 * 10.0).roundToInt() / 10.0
             val edgePct = c.marketProb?.let { mp ->
-                (((tp.toDouble() / mp) - 1.0) * 100.0).roundToInt().coerceIn(-85, 250)
+                (((techExact[idx] / mp) - 1.0) * 100.0).roundToInt().coerceIn(-85, 250)
             }
             val effectiveOdds = c.horse.marketOdds?.takeIf { it > 1.0 } ?: c.marketProb?.let { 100.0 / it }
             val quarterKellyPct = if (effectiveOdds != null && effectiveOdds > 1.05) {
-                val p = wp / 100.0
+                val p = wpExact / 100.0
                 val b = effectiveOdds - 1.0
                 val k = ((b * p - (1.0 - p)) / b).coerceAtLeast(0.0)
                 ((k * 0.25 * 100.0) * 10.0).roundToInt() / 10.0
@@ -365,6 +380,25 @@ object QuantPredictor {
         return next to hitTxt
     }
 
+    private fun computeSteamInfo(h: ParsedHorseRow): Triple<Double, Double?, Double?> {
+        val sitePairs = h.siteBreakdown.values.mapNotNull { info ->
+            val op = info.openingOdds
+            val lv = info.liveOdds
+            if (op != null && lv != null && op > 1.0 && lv > 1.0) op to lv else null
+        }
+        if (sitePairs.isNotEmpty()) {
+            val avgRatio = sitePairs.map { (op, lv) -> ((op - lv) / op).coerceIn(-0.4, 0.4) }.average()
+            val strongest = sitePairs.maxByOrNull { (op, lv) -> abs((op - lv) / op) }
+            return Triple(avgRatio, strongest?.first, strongest?.second)
+        }
+        val op = h.openingOdds
+        val lv = h.marketOdds
+        val ratio = if (op != null && lv != null && op > 1.0 && lv > 1.0) {
+            ((op - lv) / op).coerceIn(-0.4, 0.4)
+        } else 0.0
+        return Triple(ratio, op, lv)
+    }
+
     private fun computeNormalizedMarketProbs(horses: List<ParsedHorseRow>): List<Double?> {
         val rawProbs = horses.map { h ->
             h.marketConsensusPct?.takeIf { it > 0.0 }
@@ -490,16 +524,28 @@ object QuantPredictor {
         else -> -0.22
     }
 
-    private fun softmaxPercents(scores: List<Double>, temp: Double): List<Int> {
+    private fun softmaxExact(scores: List<Double>, temp: Double): List<Double> {
+        if (scores.isEmpty()) return emptyList()
         val maxS = scores.maxOrNull() ?: 0.0
         val exps = scores.map { exp(((it - maxS) / temp).coerceIn(-8.0, 0.0)) }
         val sum = exps.sum().takeIf { it > 0.0 } ?: 1.0
-        return exps.map { ((it / sum) * 100.0).roundToInt().coerceIn(1, 95) }
+        return exps.map { (it / sum) * 100.0 }
+    }
+
+    private fun roundPercentsTo100(exact: List<Double>): List<Int> {
+        if (exact.isEmpty()) return emptyList()
+        val rounded = exact.map { it.roundToInt().coerceIn(1, 95) }.toMutableList()
+        val diff = 100 - rounded.sum()
+        if (diff != 0 && rounded.size <= 20) {
+            val maxIdx = rounded.indices.maxByOrNull { exact[it] } ?: 0
+            rounded[maxIdx] = (rounded[maxIdx] + diff).coerceIn(1, 95)
+        }
+        return rounded
     }
 
     private fun buildHorseStrengths(c: ComputedHorse, f: List<Double>, edgePct: Int?, avgWeight: Double?, avgBestTime: Double?): List<String> = buildList {
-        if (c.steamRatio >= 0.08 && c.horse.openingOdds != null && c.horse.marketOdds != null) {
-            add("🔥 پول هوشمند: افت ضریب (${fmt1(c.horse.openingOdds)} ← ${fmt1(c.horse.marketOdds)})")
+        if (c.steamRatio >= 0.08 && c.steamOpeningOdds != null && c.steamLiveOdds != null) {
+            add("🔥 پول هوشمند: افت ضریب (${fmt1(c.steamOpeningOdds)} ← ${fmt1(c.steamLiveOdds)})")
         }
         if (c.horse.recentDigits.any { it == 1 }) {
             add("سابقه برد در کورس‌های اخیر")
@@ -516,8 +562,8 @@ object QuantPredictor {
     }.take(4)
 
     private fun buildHorseRisks(c: ComputedHorse, f: List<Double>): List<String> = buildList {
-        if (c.steamRatio <= -0.14 && c.horse.openingOdds != null && c.horse.marketOdds != null) {
-            add("افت اقبال بازار: افزایش ضریب (${fmt1(c.horse.openingOdds)} ← ${fmt1(c.horse.marketOdds)})")
+        if (c.steamRatio <= -0.14 && c.steamOpeningOdds != null && c.steamLiveOdds != null) {
+            add("افت اقبال بازار: افزایش ضریب (${fmt1(c.steamOpeningOdds)} ← ${fmt1(c.steamLiveOdds)})")
         }
         if (c.trendSlope >= 0.9) add("📉 روند نزولی در کورس‌های اخیر")
         if (f[0] <= -0.35) add("افت فرم در مسابقات اخیر")
@@ -530,8 +576,10 @@ object QuantPredictor {
         val list = mutableListOf<AnomalySignal>()
         enriched.filter { it.computed.steamRatio >= 0.08 }.forEach { e ->
             val h = e.computed.horse
-            if (h.openingOdds != null && h.marketOdds != null) {
-                list.add(AnomalySignal("پول هوشمند (Steamer) روی #${h.number} ${h.horseName}", "هشدار بالا", "ضریب اسب از ${fmt1(h.openingOdds)} به ${fmt1(h.marketOdds)} کاهش یافته است (ورود سرمایه جدی)."))
+            val op = e.computed.steamOpeningOdds
+            val lv = e.computed.steamLiveOdds
+            if (op != null && lv != null) {
+                list.add(AnomalySignal("پول هوشمند (Steamer) روی #${h.number} ${h.horseName}", "هشدار بالا", "ضریب اسب از ${fmt1(op)} به ${fmt1(lv)} کاهش یافته است (ورود سرمایه جدی)."))
             }
         }
         horses.filter { it.trainer.isNotBlank() }.groupBy { it.trainer.trim().lowercase() }.filter { it.value.size >= 2 }.forEach { (_, g) ->
@@ -544,11 +592,15 @@ object QuantPredictor {
             list.add(AnomalySignal("ارزش پنهان روی #${e.computed.horse.number} ${e.computed.horse.horseName}", "هشدار بالا", "بازار خالص فقط ${e.computed.marketProb?.roundToInt()}٪ است اما شاخص فنی ${e.techProb}٪ است (Edge +${e.edgePct}٪)."))
         }
         if (avgBestTime != null) {
-            horses.filter { it.bestTimeSec != null }.minByOrNull { it.bestTimeSec!! }?.let { f ->
-                if ((f.marketAgfPct ?: 50.0) < 15.0) {
-                    list.add(AnomalySignal("سریع‌ترین رکورد کم‌توجه: #${f.number} ${f.horseName}", "نکته تاکتیکی", "بهترین زمان (${formatSec(f.bestTimeSec!!)}) را دارد اما درصد بازار پایینی گرفته است."))
+            enriched.filter { it.computed.horse.bestTimeSec != null }
+                .minByOrNull { it.computed.horse.bestTimeSec!! }
+                ?.let { fastest ->
+                    val f = fastest.computed.horse
+                    val mProb = fastest.computed.marketProb ?: f.marketAgfPct ?: 50.0
+                    if (mProb < 15.0) {
+                        list.add(AnomalySignal("سریع‌ترین رکورد کم‌توجه: #${f.number} ${f.horseName}", "نکته تاکتیکی", "بهترین زمان (${formatSec(f.bestTimeSec!!)}) را دارد اما اقبال بازار پایینی (${mProb.roundToInt()}٪) گرفته است."))
+                    }
                 }
-            }
         }
         return list.take(6)
     }
@@ -579,7 +631,9 @@ object QuantPredictor {
         val winRate: Int,
         val placeRate: Int,
         val trendSlope: Double,
-        val steamRatio: Double
+        val steamRatio: Double,
+        val steamOpeningOdds: Double?,
+        val steamLiveOdds: Double?
     )
 
     private data class EnrichedHorse(
