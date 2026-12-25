@@ -576,25 +576,59 @@ private fun LiveBrowserTab(
                 val js = """
                     (function() {
                         var parts = ["عنوان: " + document.title, "آدرس: " + window.location.href];
-                        var hasShadow = false;
-                        function collectTables(root) {
-                            root.querySelectorAll("table").forEach(function(table, idx) {
-                                parts.push("--- جدول " + (idx + 1) + " ---");
-                                table.querySelectorAll("tr").forEach(function(row) {
-                                    var cells = [], hasText = false;
-                                    row.querySelectorAll("th, td").forEach(function(cell) {
-                                        var t = (cell.innerText || "").trim().replace(/\n+/g, " · ").replace(/[ \t]+/g, " ");
-                                        if (t) hasText = true;
-                                        cells.push(t || " ");
-                                        var span = cell.colSpan || 1;
-                                        for (var s = 1; s < span; s++) cells.push(" ");
-                                    });
-                                    if (cells.length > 0 && hasText) parts.push(cells.join(" | "));
-                                });
-                            });
-                            root.querySelectorAll("*").forEach(function(el) { if (el.shadowRoot) { hasShadow = true; collectTables(el.shadowRoot); } });
+                        function isVis(el) {
+                            if (!el) return false;
+                            var st = window.getComputedStyle(el);
+                            if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                            var r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
                         }
-                        collectTables(document);
+                        var activeCity = document.querySelector(".races-tabs .active, ul.nav-tabs li.active a, .city-tabs .active, [class*='sehir'].active");
+                        if (activeCity && isVis(activeCity)) parts.push("شهر فعال: " + (activeCity.innerText || "").trim());
+                        var activeRace = document.querySelector("[class*='kosu'].active, .race-tabs .active, li.active a[href*='Kosu']");
+                        if (activeRace && isVis(activeRace)) parts.push("کورس فعال: " + (activeRace.innerText || "").trim());
+
+                        var hasShadow = false;
+                        var allTables = [];
+                        function gatherTables(root) {
+                            root.querySelectorAll("table").forEach(function(t) { allTables.push(t); });
+                            root.querySelectorAll("*").forEach(function(el) {
+                                if (el.shadowRoot) { hasShadow = true; gatherTables(el.shadowRoot); }
+                            });
+                        }
+                        gatherTables(document);
+                        var visTables = allTables.filter(isVis);
+                        var targetTables = visTables.length > 0 ? visTables : allTables;
+
+                        targetTables.forEach(function(table, idx) {
+                            var ctxLines = [];
+                            var ctxEl = table;
+                            for (var lvl = 0; lvl < 3 && ctxLines.length === 0 && ctxEl; lvl++) {
+                                var p = ctxEl.previousElementSibling;
+                                for (var step = 0; step < 4 && p; step++) {
+                                    if (isVis(p) && p.tagName !== "TABLE" && !p.querySelector("table")) {
+                                        var pt = (p.innerText || "").trim().replace(/\s+/g, " ");
+                                        if (pt && pt.length < 400) ctxLines.unshift(pt);
+                                    }
+                                    p = p.previousElementSibling;
+                                }
+                                ctxEl = ctxEl.parentElement;
+                            }
+                            if (ctxLines.length > 0) parts.push(ctxLines.join("\n"));
+                            parts.push("--- جدول " + (idx + 1) + " ---");
+                            table.querySelectorAll("tr").forEach(function(row) {
+                                var cells = [], hasText = false;
+                                row.querySelectorAll("th, td").forEach(function(cell) {
+                                    var t = (cell.innerText || "").trim().replace(/\n+/g, " · ").replace(/[ \t]+/g, " ");
+                                    if (t) hasText = true;
+                                    cells.push(t || " ");
+                                    var span = cell.colSpan || 1;
+                                    for (var s = 1; s < span; s++) cells.push(" ");
+                                });
+                                if (cells.length > 0 && hasText) parts.push(cells.join(" | "));
+                            });
+                        });
+
                         function collectDeepText(root) {
                             var lines = [];
                             function walk(node) {
@@ -603,6 +637,7 @@ private fun LiveBrowserTab(
                                 if (node.nodeType !== 1 && node.nodeType !== 11) return;
                                 var tag = (node.tagName || "").toUpperCase();
                                 if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG") return;
+                                if (node.nodeType === 1 && !isVis(node)) return;
                                 if (node.shadowRoot) walk(node.shadowRoot);
                                 if (node.childNodes) for (var i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
                             }
