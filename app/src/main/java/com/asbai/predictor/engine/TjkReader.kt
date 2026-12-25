@@ -53,24 +53,36 @@ object TjkReader {
 
         var distMeters: Int? = null
         var surface = ""
-        for (ln in lines.take(45)) {
+        for (ln in lines) {
             val dm = Regex("""(\d{3,4})\s*(?:m\.?\s*)?(cim|kum|sentetik)""").find(normTr(ln))
             if (dm != null) {
-                distMeters = dm.groupValues[1].toIntOrNull()
-                val s = dm.groupValues[2]
-                surface = when {
-                    "cim" in s -> "چمن"
-                    "kum" in s -> "خاکی"
-                    "sentetik" in s -> "سنتتیک"
-                    else -> ""
+                val d = dm.groupValues[1].toIntOrNull()
+                if (d != null && d in 800..4000) {
+                    distMeters = d
+                    val s = dm.groupValues[2]
+                    surface = when {
+                        "cim" in s -> "چمن"
+                        "kum" in s -> "خاکی"
+                        "sentetik" in s -> "سنتتیک"
+                        else -> ""
+                    }
+                    break
                 }
-                break
             }
         }
 
         val horses = parseTables(lines)
-        val kosuTitle = lines.firstOrNull { Regex("""\d+\.\s*kosu""").containsMatchIn(normTr(it)) }
-        val title = kosuTitle?.take(60) ?: pageTitle.ifBlank { "مسابقات ترکیه (TJK)" }
+        val cityLine = lines.firstOrNull { it.startsWith("شهر فعال:") }
+            ?.removePrefix("شهر فعال:")?.trim()?.substringBefore("(")?.trim().orEmpty()
+        val activeKosu = lines.firstOrNull { it.startsWith("کورس فعال:") }
+            ?.removePrefix("کورس فعال:")?.trim()
+        val kosuTitle = activeKosu ?: lines.firstOrNull { Regex("""\d+\.\s*kosu""").containsMatchIn(normTr(it)) }?.take(55)
+        val title = when {
+            cityLine.isNotBlank() && kosuTitle != null -> "$cityLine — $kosuTitle"
+            kosuTitle != null -> kosuTitle
+            cityLine.isNotBlank() -> cityLine
+            else -> pageTitle.ifBlank { "مسابقات ترکیه (TJK)" }
+        }
         val ctx = ParsedRaceContext(title, distMeters, surface, horses)
         val label = if (horses.size >= 2) "موتور اختصاصی ترکیه TJK (${horses.size} اسب ✅)" else "جدول TJK پیدا نشد"
         return ReadPageResult(ctx, label, cleanText)
@@ -131,6 +143,7 @@ object TjkReader {
                 ?: (out.size + 1).toString()
 
             val cleanName = tooltipRegex.replace(numAndName?.groupValues?.get(3) ?: firstSeg, "")
+                .let { Regex("""\(\d{1,2}\)""").replace(it, "") }
                 .let { equipRegex.replace(it, "") }
                 .replace(Regex("""\s+"""), " ")
                 .trim(' ', '.', '-')
