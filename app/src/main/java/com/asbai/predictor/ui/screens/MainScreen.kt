@@ -6,6 +6,8 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -552,9 +554,14 @@ private fun LiveBrowserTab(
                         settings.javaScriptEnabled = true; settings.domStorageEnabled = true
                         settings.loadWithOverviewMode = true; settings.useWideViewPort = true
                         settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+                        // تزریق sniffer قبل از اجرای هر اسکریپتی از صفحه، تا درخواست‌های fetch/XHR اولیه (دیتای اسب‌ها) از دست نرن
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                            runCatching { WebViewCompat.addDocumentStartJavaScript(this, SNIFFER_JS, setOf("*")) }
+                        }
                         webViewClient = object : WebViewClient() {
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                view?.evaluateJavascript("window.__capturedRacePayloads = [];", null)
+                                // ریست نکن: در onPageStarted صفحه جدید ممکن است از قبل payload گرفته باشد.
+                                // خود sniffer با تغییر URL لیست را خالی می‌کند.
                                 view?.evaluateJavascript(SNIFFER_JS, null)
                             }
                             override fun onPageFinished(view: WebView?, url: String?) {
