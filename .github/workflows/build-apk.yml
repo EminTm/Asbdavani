@@ -30,17 +30,27 @@ jobs:
           gradle-version: '8.9'
 
       - name: Decode Fixed Keystore
+        id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > release.keystore
+            echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "Fixed keystore ready."
           else
-            echo "Warning: KEYSTORE_BASE64 secret not set."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Keystore secrets missing. APK is signed with a random debug key and will NOT be published as a release (in-app update would fail)."
           fi
 
       - name: Build Debug APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -f ./gradlew ]; then
             chmod +x ./gradlew
@@ -55,7 +65,9 @@ jobs:
           name: AsbDavaniAI-debug-apk
           path: app/build/outputs/apk/debug/*.apk
 
+      # فقط APKهایی که با کلید ثابت امضا شده‌اند منتشر می‌شوند تا آپدیت داخل برنامه همیشه نصب شود
       - name: Publish GitHub Release
+        if: ${{ steps.keystore.outputs.signed == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: v1.0.${{ github.run_number }}
