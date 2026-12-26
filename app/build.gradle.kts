@@ -21,21 +21,28 @@ android {
         resValue("string", "github_repo", githubRepo)
     }
 
+    // پسوردها فقط از Secrets گیت‌هاب خوانده می‌شوند، هیچ مقدار پیش‌فرضی داخل کد نیست
     val keystoreFile = rootProject.file("release.keystore")
+    val ksPassword = System.getenv("KEYSTORE_PASSWORD")
+    val ksAlias = System.getenv("KEY_ALIAS")
+    val ksKeyPassword = System.getenv("KEY_PASSWORD")
+    val hasFixedKeystore = keystoreFile.exists() &&
+        !ksPassword.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPassword.isNullOrBlank()
+
     signingConfigs {
-        if (keystoreFile.exists()) {
+        if (hasFixedKeystore) {
             create("fixedDebug") {
                 storeFile = keystoreFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "asbdavani1234"
-                keyAlias = System.getenv("KEY_ALIAS") ?: "asbdavani"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "asbdavani1234"
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
             }
         }
     }
 
     buildTypes {
         debug {
-            if (keystoreFile.exists()) {
+            if (hasFixedKeystore) {
                 signingConfig = signingConfigs.getByName("fixedDebug")
             }
         }
@@ -67,6 +74,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.webkit:webkit:1.12.1")
 
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
