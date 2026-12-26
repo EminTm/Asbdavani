@@ -22,6 +22,8 @@ import com.asbai.predictor.network.HubRaceSummary
 import com.asbai.predictor.util.AppUpdateInfo
 import com.asbai.predictor.util.AppUpdater
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +35,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 
 enum class AppTab(val title: String) {
@@ -42,9 +45,67 @@ enum class AppTab(val title: String) {
     SETTINGS("کالیبراسیون")
 }
 
-private fun dateWithOffset(offsetDays: Int = 0): String {
-    val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, offsetDays) }
-    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+private fun dateWithOffset(offsetDays: Int = 0, zoneId: String? = null): String {
+    val tz = zoneId?.let { TimeZone.getTimeZone(it) } ?: TimeZone.getDefault()
+    val cal = Calendar.getInstance(tz).apply { add(Calendar.DAY_OF_YEAR, offsetDays) }
+    return SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }.format(cal.time)
+}
+
+/** تاریخ امروز به وقت محل مسابقه (همان منطقی که کالکتورها استفاده می‌کنند). */
+private fun raceLocalToday(sourceName: String): String = when (sourceName) {
+    "tjk" -> dateWithOffset(0, "Europe/Istanbul")
+    "asbdavani" -> dateWithOffset(0, "Asia/Tehran")
+    else -> dateWithOffset(0)
+}
+
+/** همان الگوریتم jalali_to_gregorian کالکتور پایتون. */
+private fun jalaliToGregorian(jy0: Int, jm: Int, jd: Int): String {
+    val jy = jy0 + 1595
+    var days = -355668 + (365 * jy) + ((jy / 33) * 8) + (((jy % 33) + 3) / 4) + jd +
+        if (jm < 7) (jm - 1) * 31 else ((jm - 7) * 30) + 186
+    var gy = 400 * (days / 146097)
+    days %= 146097
+    if (days > 36524) {
+        days -= 1
+        gy += 100 * (days / 36524)
+        days %= 36524
+        if (days >= 365) days += 1
+    }
+    gy += 4 * (days / 1461)
+    days %= 1461
+    if (days > 365) {
+        gy += (days - 1) / 365
+        days = (days - 1) % 365
+    }
+    var gd = days + 1
+    val leap = (gy % 4 == 0 && gy % 100 != 0) || (gy % 400 == 0)
+    val monthDays = intArrayOf(0, 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    var gm = 0
+    while (gm < 13 && gd > monthDays[gm]) {
+        gd -= monthDays[gm]
+        gm++
+    }
+    return String.format(Locale.US, "%04d-%02d-%02d", gy, gm, gd)
+}
+
+/** تاریخ کورس را از خود متن صفحه می‌خواند (میلادی یا شمسی)؛ اگر نبود، تاریخ محلی پیست. */
+private fun extractRaceDate(text: String, sourceName: String): String {
+    val head = PageReaderEngine.toAsciiDigits(text.take(4000))
+    Regex("""\b(202\d)-(\d{1,2})-(\d{1,2})\b""").find(head)?.let { m ->
+        val (y, mo, d) = m.destructured
+        return String.format(Locale.US, "%04d-%02d-%02d", y.toInt(), mo.toInt(), d.toInt())
+    }
+    Regex("""\b(14[0-1]\d)[/\-](\d{1,2})[/\-](\d{1,2})\b""").find(head)?.let { m ->
+        val (y, mo, d) = m.destructured
+        runCatching { return jalaliToGregorian(y.toInt(), mo.toInt(), d.toInt()) }
+    }
+    if (sourceName == "tjk") {
+        Regex("""\b(\d{2})[./](\d{2})[./](202\d)\b""").find(head)?.let { m ->
+            val (d, mo, y) = m.destructured
+            return "$y-$mo-$d"
+        }
+    }
+    return raceLocalToday(sourceName)
 }
 
 data class MainUiState(
@@ -90,6 +151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val repo = SettingsRepository(appContext)
     private val scraper = AsbdavaniScraper()
+    private var splitJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -143,6 +205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectHubRace(raceId: String) {
         val url = _uiState.value.hubUrl
+        val hubSourceKey = "hub:$raceId"
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -162,10 +225,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             scratchedKeys = emptySet(),
                             raceDataInput = "",
                             rawPayloadWithJson = "",
-                            raceSections = emptyList()
+                            raceSections = emptyList(),
+                            // اگر این کورس قبلاً تحلیل شده، همان آیتم تاریخچه به‌روز شود نه آیتم تکراری
+                            currentPredictionId = repo.getHistory().firstOrNull { h -> h.sourceUrl == hubSourceKey }?.id
                         )
                     }
-                    analyzeCurrentRace(saveToHistory = true)
+                    analyzeCurrentRace(saveToHistory = _uiState.value.currentPredictionId == null)
                 },
                 onFailure = { err ->
                     _uiState.update {
@@ -204,14 +269,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val today = dateWithOffset(0)
             val urlLower = state.urlInput.lowercase(Locale.US)
             val sourceName = when {
                 "unibet" in urlLower -> "unibet"
                 "tjk" in urlLower -> "tjk"
-                "asbdavani" in urlLower -> "asbdavani_live"
+                // همان نام منبعِ کالکتور، تا آیدی و منبع کورس یکی باشد
+                "asbdavani" in urlLower -> "asbdavani"
                 else -> "webview"
             }
+            // تاریخ کورس از خود صفحه، نه تاریخ گوشی
+            val today = extractRaceDate(payloadText, sourceName)
 
             val raceNum = Regex("""(\d+)\.\s*Ko[sş]u""", RegexOption.IGNORE_CASE).find(ctx.raceTitle)?.groupValues?.get(1)?.toIntOrNull()
                 ?: Regex("""(?:دور|Race|Ko[sş]u)\s*(\d+)""", RegexOption.IGNORE_CASE).find(ctx.raceTitle)?.groupValues?.get(1)?.toIntOrNull()
@@ -345,18 +412,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearMessages() { _uiState.update { it.copy(statusMessage = null, errorMessage = null) } }
 
     fun updateRaceDataInput(text: String) {
-        viewModelScope.launch {
-            val sections = withContext(Dispatchers.Default) { PageReaderEngine.splitRaceSections(text, _uiState.value.urlInput) }
+        // متن باید فوری (synchronous) در state بنشیند، وگرنه TextField حروف را گم می‌کند و کرسر می‌پرد
+        _uiState.update {
+            it.copy(
+                raceDataInput = text,
+                rawPayloadWithJson = "",
+                raceSections = emptyList(),
+                scratchedKeys = emptySet(),
+                activeHubContext = null,
+                selectedHubRaceId = null,
+                currentPredictionId = null
+            )
+        }
+        // تقسیم به دورها سنگین است؛ با debounce و فقط برای آخرین متن
+        splitJob?.cancel()
+        splitJob = viewModelScope.launch {
+            delay(350)
+            val url = _uiState.value.urlInput
+            val sections = withContext(Dispatchers.Default) { PageReaderEngine.splitRaceSections(text, url) }
             _uiState.update {
-                it.copy(
-                    raceDataInput = text,
-                    rawPayloadWithJson = "",
-                    raceSections = sections,
-                    selectedSectionIndex = 0,
-                    scratchedKeys = emptySet(),
-                    activeHubContext = null,
-                    selectedHubRaceId = null
-                )
+                if (it.raceDataInput != text) it
+                else it.copy(raceSections = sections, selectedSectionIndex = 0)
             }
         }
     }
@@ -368,6 +444,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleScratchHorse(number: String, horseName: String) {
+        val st = _uiState.value
+        val hasSource = st.activeHubContext != null || st.raceSections.isNotEmpty() ||
+            st.raceDataInput.isNotBlank() || st.rawPayloadWithJson.isNotBlank()
+        if (!hasSource) {
+            showError("این گزارش از تاریخچه است و داده خامش در دسترس نیست. برای خط زدن، کورس را دوباره از مخزن یا سایت باز کنید.")
+            return
+        }
         val key = "$number:$horseName"
         val cur = _uiState.value.scratchedKeys.toMutableSet()
         if (key in cur) cur.remove(key) else cur.add(key)
@@ -386,7 +469,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     statusMessage = "در حال دریافت صفحه...",
                     needsWebViewHint = false,
                     activeHubContext = null,
-                    selectedHubRaceId = null
+                    selectedHubRaceId = null,
+                    currentPredictionId = null
                 )
             }
             scraper.fetchPage(targetUrl).fold(
@@ -449,7 +533,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         scratchedKeys = state.scratchedKeys
                     )
                 }
-                handlePredictionResult(result, state.hubUrl, hubCtx.raceTitle, saveToHistory)
+                val hubKey = state.selectedHubRaceId?.let { "hub:$it" } ?: state.hubUrl
+                handlePredictionResult(result, hubKey, hubCtx.raceTitle, saveToHistory)
             }
             return
         }
@@ -561,7 +646,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 scratchedKeys = item.report.scratchedKeys.toSet(),
                 activeHubContext = null,
                 selectedHubRaceId = null,
-                urlInput = item.sourceUrl,
+                // داده خام کورس قبلی پاک شود، وگرنه «خط زدن» کورس دیگری را تحلیل و روی این آیتم ذخیره می‌کند
+                raceDataInput = "",
+                rawPayloadWithJson = "",
+                raceSections = emptyList(),
+                selectedSectionIndex = 0,
+                urlInput = item.sourceUrl.takeUnless { u -> u.startsWith("hub:") } ?: it.urlInput,
                 selectedTab = AppTab.PREDICT,
                 statusMessage = "گزارش تاریخچه (${item.timestamp}) بارگذاری شد."
             )
