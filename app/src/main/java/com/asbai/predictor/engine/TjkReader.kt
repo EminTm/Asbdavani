@@ -76,7 +76,22 @@ object TjkReader {
             ?.removePrefix("شهر فعال:")?.trim()?.substringBefore("(")?.trim().orEmpty()
         val activeKosu = lines.firstOrNull { it.startsWith("کورس فعال:") }
             ?.removePrefix("کورس فعال:")?.trim()
-        val kosuTitle = activeKosu ?: lines.firstOrNull { Regex("""\d+\.\s*kosu""").containsMatchIn(normTr(it)) }?.take(55)
+        // عنوان کورس = نزدیک‌ترین خط «N. Koşu» قبل از هدر جدول اسب‌ها،
+        // نه اولین خط صفحه (که تب «1. Koşu 17.15» است و شماره دور را اشتباه می‌کرد)
+        val kosuRegex = Regex("""\d+\.\s*kosu""")
+        val headerIdx = lines.indexOfFirst { ln ->
+            ln.contains("|") && ln.split("|").map { normTr(it) }.let { c ->
+                c.any { Regex("""at\s*ism""").containsMatchIn(it) } && c.any { "jokey" in it }
+            }
+        }
+        val nearestKosu = if (headerIdx > 0) {
+            (headerIdx - 1 downTo maxOf(0, headerIdx - 25)).asSequence()
+                .map { lines[it] }
+                .firstOrNull { kosuRegex.containsMatchIn(normTr(it)) && !it.contains("|") }
+                ?.let { ln -> Regex("""\d+\.\s*Ko[sş]u[^|]{0,40}""", RegexOption.IGNORE_CASE).find(ln)?.value?.trim() ?: ln.take(55) }
+        } else null
+        val kosuTitle = activeKosu ?: nearestKosu
+            ?: lines.firstOrNull { kosuRegex.containsMatchIn(normTr(it)) }?.take(55)
         val title = when {
             cityLine.isNotBlank() && kosuTitle != null -> "$cityLine — $kosuTitle"
             kosuTitle != null -> kosuTitle
@@ -96,8 +111,15 @@ object TjkReader {
         var idxOwner = -1; var idxTrainer = -1; var idxGate = -1; var idxHp = -1
         var idxSon6 = -1; var idxKgs = -1; var idxS20 = -1; var idxBestTime = -1
         var idxGny = -1; var idxAgf = -1
+        var headerCellCount = 0
 
         for (line in lines) {
+            // پایان جدول: هر خطی بعد از جدول (منو، فوتر و لینک‌هایی که خودشان «|» دارند) دیگر ردیف اسب نیست
+            if (line.startsWith("--- ")) {
+                if (out.size >= 2) break
+                inTable = false
+                continue
+            }
             if (!line.contains("|")) continue
             val rawCells = line.split("|").map { it.trim() }
             val normCells = rawCells.map { normTr(it) }
@@ -107,6 +129,7 @@ object TjkReader {
             if (hasAtIsmi && hasJokey) {
                 if (out.size >= 2) break
                 inTable = true
+                headerCellCount = rawCells.size
                 idxNum = normCells.indexOfFirst { it == "n" || it == "#" || it == "no" }
                 idxName = normCells.indexOfFirst { Regex("""at\s*ism""").containsMatchIn(it) }
                 idxWeight = normCells.indexOfFirst { "siklet" in it }
@@ -125,6 +148,8 @@ object TjkReader {
             }
 
             if (!inTable || idxName < 0) continue
+            // ردیف واقعی جدول تقریباً هم‌اندازه هدر است؛ خطوطی مثل «PDF Program | CSV Program» رد می‌شوند
+            if (headerCellCount > 0 && rawCells.size < headerCellCount - 3) continue
 
             fun cellAt(idx: Int): String = if (idx >= 0) rawCells.getOrNull(idx).orEmpty() else ""
 
@@ -138,9 +163,10 @@ object TjkReader {
             val numAndName = Regex("""^(\d{1,2})\s*[.\-)]\s*(?:\((\d{1,2})\)\s*[.\-)]?\s*)?(.+)$""").find(firstSeg)
 
             val explicitNum = cellAt(idxNum)
-            val number = Regex("""(\d{1,2})""").find(explicitNum)?.groupValues?.get(1)
+            // اسب بدون شماره معتبر، اسب نیست (قبلاً شماره ترتیبی ساختگی می‌گرفت)
+            val number = Regex("""^\s*(\d{1,2})\b""").find(explicitNum)?.groupValues?.get(1)
                 ?: numAndName?.groupValues?.get(1)
-                ?: (out.size + 1).toString()
+                ?: continue
 
             val cleanName = tooltipRegex.replace(numAndName?.groupValues?.get(3) ?: firstSeg, "")
                 .let { Regex("""\(\d{1,2}\)""").replace(it, "") }

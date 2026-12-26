@@ -298,13 +298,26 @@ object QuantPredictor {
         val gap23 = if (enriched.size >= 3) enriched[1].winProb - enriched[2].winProb else 0
         val dataRichness = listOf(avgBestTime != null, avgRating != null, avgWeight != null, rawFormScores.any { it != 50.0 }).count { it }
 
-        val stars = when {
+        // کورس‌هایی که بیشتر اسب‌ها سابقه ندارند (مثل Maiden دوساله‌ها) نباید اطمینان «بسیار بالا» بگیرند
+        val horsesWithHistory = activeHorses.count { it.recentDigits.size >= 2 || it.formString != null }
+        val historyRatio = horsesWithHistory.toDouble() / fieldSize
+        val rawStars = when {
             gap12 >= 10 && dataRichness >= 2 -> 4
             gap12 >= 6 -> 3
             gap12 >= 3 -> 2
             else -> 1
         }
-        val confPct = (48 + dataRichness * 8 + gap12.coerceAtMost(14)).coerceIn(45, 89)
+        val stars = when {
+            historyRatio < 0.5 -> rawStars.coerceAtMost(2)
+            historyRatio < 0.75 || fieldSize >= 12 -> rawStars.coerceAtMost(3)
+            else -> rawStars
+        }
+        val confCap = when {
+            historyRatio < 0.5 -> 62
+            historyRatio < 0.75 || fieldSize >= 12 -> 74
+            else -> 89
+        }
+        val confPct = (48 + dataRichness * 8 + gap12.coerceAtMost(14)).coerceIn(45, confCap)
         val confLvl = when {
             stars >= 4 -> "بسیار بالا"
             stars == 3 -> "خوب"
@@ -404,10 +417,17 @@ object QuantPredictor {
     }
 
     private fun computeNormalizedMarketProbs(horses: List<ParsedHorseRow>): List<Double?> {
+        // بازار برد واقعی = ضریب گانیان (Gny). AGF درصد شرط‌بندان 6'لی است، نه بازار برد،
+        // پس فقط با وزن کم کمکی است. قبلاً AGF بر ضریب مقدم بود و Edge الکی +172٪ می‌شد.
         val rawProbs = horses.map { h ->
-            h.marketConsensusPct?.takeIf { it > 0.0 }
-                ?: h.marketAgfPct?.takeIf { it > 0.0 }
-                ?: h.marketOdds?.takeIf { it > 1.0 }?.let { 100.0 / it }
+            val oddsProb = h.marketOdds?.takeIf { it > 1.0 }?.let { 100.0 / it }
+            val agf = h.marketAgfPct?.takeIf { it > 0.0 }
+            when {
+                h.marketConsensusPct != null && h.marketConsensusPct > 0.0 -> h.marketConsensusPct
+                oddsProb != null && agf != null -> oddsProb * 0.8 + agf * 0.2
+                oddsProb != null -> oddsProb
+                else -> agf
+            }
         }
         val validCount = rawProbs.count { it != null }
         val totalSum = rawProbs.filterNotNull().sum()
