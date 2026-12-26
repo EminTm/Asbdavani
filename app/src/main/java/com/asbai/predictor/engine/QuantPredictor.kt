@@ -58,6 +58,8 @@ object QuantPredictor {
         }
 
         val fieldSize = activeHorses.size
+        // دپار نسبت به کل کورس سنجیده شود (قبل از خط زدن)، نه فقط اسب‌های باقی‌مانده
+        val drawFieldSize = maxOf(ctx.horses.size, ctx.horses.mapNotNull { it.gate }.maxOrNull() ?: 0)
         val placeCutoff = when {
             fieldSize <= 4 -> 1
             fieldSize <= 7 -> 2
@@ -97,7 +99,7 @@ object QuantPredictor {
             val fFreshness = computeFreshnessFeature(h.daysSinceLast)
 
             val drawPct = h.gate?.let { g ->
-                ((g - 1).toDouble() / (fieldSize - 1).coerceAtLeast(1)).coerceIn(0.0, 1.0)
+                ((g - 1).toDouble() / (drawFieldSize - 1).coerceAtLeast(1)).coerceIn(0.0, 1.0)
             }
             val fDraw = computeDrawFeature(drawPct)
 
@@ -109,13 +111,14 @@ object QuantPredictor {
             val fMarket = (baseMarket + (steamRatio * 1.6)).coerceIn(-1.0, 1.0)
 
             val features = listOf(fForm, fSpeed, fRating, fWeight, fFreshness, fDraw, fMarket)
+            // techScore فقط فاکتورهای فنی است. steam (حرکت ضریب) اطلاعات بازار است و
+            // قبلاً هم اینجا و هم داخل fMarket حساب می‌شد، که Edge را الکی بزرگ می‌کرد.
             val techScore = (fForm * effWeights.formWeight) +
                 (fSpeed * effWeights.speedWeight) +
                 (fRating * effWeights.ratingWeight) +
                 (fWeight * effWeights.weightDiffWeight) +
                 (fFreshness * effWeights.freshnessWeight) +
-                (fDraw * effWeights.drawWeight) +
-                (steamRatio * 0.55)
+                (fDraw * effWeights.drawWeight)
             val totalScore = techScore + (fMarket * effWeights.marketWeight)
             val (winRate, placeRate) = extractWinPlaceRates(h)
 
